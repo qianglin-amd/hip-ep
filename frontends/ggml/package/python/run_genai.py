@@ -61,9 +61,7 @@ def main():
     start = time.perf_counter()
     model = og.Model(hipep.genai_config(args.model_dir))
     tokenizer = og.Tokenizer(model)
-    print(
-        f"model loaded on {hipep.GENAI_EP_NAME} in {time.perf_counter() - start:.1f} s"
-    )
+    print(f"model loaded on {model.device_type} in {time.perf_counter() - start:.1f} s")
 
     # Some exports keep the chat template in its own file rather than in
     # tokenizer_config.json.

@@ -21,9 +21,13 @@ BIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin"))
 EP_LIBRARY = os.path.join(BIN_DIR, "hipgpu.dll")
 
 # Registration names. ONNX Runtime reports the EP under the name it was
-# registered with; GenAI configs written for this EP name it "AMDGPU".
+# registered with. ONNX Runtime GenAI attaches its AMDGPU device (provider
+# "AMDGPU" in genai_config.json) only to an EP registered as
+# "AMDGPUExecutionProvider"; under any other name the model fails with
+# "Failed to create allocator for AMDGPU".
 ORT_EP_NAME = "hipgpu"
-GENAI_EP_NAME = "AMDGPU"
+GENAI_EP_NAME = "AMDGPUExecutionProvider"
+GENAI_PROVIDER = "AMDGPU"
 
 _registered = set()
 
@@ -79,13 +83,13 @@ def register_genai(name=GENAI_EP_NAME):
         _registered.add(("genai", name))
 
 
-def genai_config(model_dir, name=GENAI_EP_NAME):
+def genai_config(model_dir):
     """An og.Config for model_dir that runs on the HIP EP, whatever provider
     the model's genai_config.json names."""
     import onnxruntime_genai as og
 
-    register_genai(name)
+    register_genai()
     config = og.Config(model_dir)
     config.clear_providers()
-    config.append_provider(name)
+    config.append_provider(GENAI_PROVIDER)
     return config

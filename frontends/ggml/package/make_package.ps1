@@ -27,6 +27,12 @@ param(
     # or a release zip, plus a wheels\ folder of onnxruntime-genai, onnxruntime
     # and numpy wheels for offline Python installs.
     [Parameter(Mandatory)] [string] $OgaDir,
+    # Optional ONNX Runtime to ship instead of the one in HipEpBin (an extracted
+    # Microsoft.ML.OnnxRuntime NuGet package or release zip). Needed when the
+    # OGA release requires a newer ONNX Runtime API than the hip-ep build's
+    # (onnxruntime-genai 0.20 needs 1.32); the HIP EP plugin and runner work
+    # with newer ONNX Runtime releases.
+    [string] $OrtDir = "",
     [string] $Arch = "gfx1151",
     [string] $OutDir = (Join-Path (Get-Location) "dist"),
     [string] $Name = "",
@@ -34,6 +40,14 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+function Find-First([string] $Dir, [string[]] $Relative) {
+    foreach ($r in $Relative) {
+        $p = Join-Path $Dir $r
+        if (Test-Path $p) { return $p }
+    }
+    throw "none of $($Relative -join ', ') under $Dir"
+}
 
 function Copy-Required([string] $Path, [string] $Dest) {
     if (-not (Test-Path $Path)) { throw "missing: $Path" }
@@ -61,18 +75,18 @@ foreach ($f in "ggml-hipep.dll", "hipgpu.dll", "onnxruntime.dll",
     Copy-Required (Join-Path $HipEpBin $f) $bin
 }
 
+if ($OrtDir) {
+    $ortNative = Split-Path (Find-First $OrtDir "runtimes\win-x64\native\onnxruntime.dll", "lib\onnxruntime.dll")
+    foreach ($dll in "onnxruntime.dll", "onnxruntime_providers_shared.dll") {
+        if (Test-Path (Join-Path $ortNative $dll)) { Copy-Item (Join-Path $ortNative $dll) $bin -Force }
+    }
+}
+
 # Python helpers for ONNX Runtime and ONNX Runtime GenAI.
 Copy-Required (Join-Path $PSScriptRoot "python") $root
 
 # ONNX Runtime GenAI (OGA): the runtime and oga-chat, the C/C++ SDK, and the
 # Python wheels for an offline install.
-function Find-First([string] $Dir, [string[]] $Relative) {
-    foreach ($r in $Relative) {
-        $p = Join-Path $Dir $r
-        if (Test-Path $p) { return $p }
-    }
-    throw "none of $($Relative -join ', ') under $Dir"
-}
 Copy-Required (Join-Path $HipEpBin "oga-chat.exe") $bin
 Copy-Item (Find-First $OgaDir "runtimes\win-x64\native\onnxruntime-genai.dll", "lib\onnxruntime-genai.dll") $bin
 $sdk = Join-Path $root "sdk\onnxruntime-genai"

@@ -260,8 +260,13 @@ ONNX Runtime GenAI models are directories with a `genai_config.json`, a
 `model.onnx` (+ `model.onnx.data`) and a tokenizer, for example the int4
 Phi-3.5 or Llama 3.x exports. The package carries OGA (version in
 `VERSION.txt`) and runs these models on the HIP EP plugin, which it registers
-with OGA under the name `AMDGPU`. Whatever provider the model's
-`genai_config.json` names (`dml`, `cuda`, ...), the model runs on the HIP EP.
+with OGA as `AMDGPUExecutionProvider` and selects as provider `AMDGPU`.
+Whatever provider the model's `genai_config.json` names (`dml`, `cuda`, ...),
+the model runs on the HIP EP. OGA needs exactly that registration name: under
+any other name the model fails to load with `Failed to create allocator for
+AMDGPU`. Instead of registering the EP in code, you can also set
+`AMDGPU_EP_PATH` to the full path of `bin\hipgpu.dll` and select provider
+`AMDGPU`; OGA then loads the EP itself.
 
 ### Without Python: oga-chat.cmd
 
@@ -308,7 +313,8 @@ model:
 #include "ort_genai.h"
 
 OgaHandle handle;
-OgaRegisterExecutionProviderLibrary("AMDGPU", R"(C:\hipep\bin\hipgpu.dll)");
+OgaRegisterExecutionProviderLibrary("AMDGPUExecutionProvider",
+                                    R"(C:\hipep\bin\hipgpu.dll)");
 auto config = OgaConfig::Create(R"(C:\models\phi3.5-mini-instruct-int4)");
 config->ClearProviders();
 config->AppendProvider("AMDGPU");
@@ -370,7 +376,9 @@ the package changes. To clear it, delete that folder.
 | Long pause on the first prompt | First-time compilation; later runs use the cache. |
 | Some ops still on the CPU | Expected for ops the backend does not support yet; run with `GGML_HIPEP_VERBOSE=1` to list them. |
 | ONNX: session creation fails because nodes would run on the CPU | The model has ops the HIP EP does not support. Use `--allow-cpu-fallback` (runner) or `allow_cpu_fallback=True` (Python) to run those nodes on the CPU. |
-| ONNX Python: `no hipgpu device found` or registration fails | Use `onnxruntime` 1.24 or newer (64-bit Python) and update the AMD driver. |
+| ONNX Python: `no hipgpu device found` or registration fails | Use `onnxruntime` 1.32 or newer (64-bit Python) and update the AMD driver. |
+| OGA: `Failed to create allocator for AMDGPU: No requested allocator available` | The EP was registered under another name. Register `hipgpu.dll` as `AMDGPUExecutionProvider` (or set `AMDGPU_EP_PATH`). |
+| OGA: `The requested API version [32] is not available` | OGA 0.20 needs ONNX Runtime 1.32 or newer; use the package's `bin\onnxruntime.dll` or `pip install onnxruntime>=1.32`. |
 | ONNX: `EP library not found` | Run `bin\hip-onnx-runner.exe` from the package (it looks next to itself) or set `MORPHIZEN_EP_LIB` to the full path of `hipgpu.dll`. |
 | OGA: `hipMalloc failed ... out of memory`, then `unspecified launch failure` | The KV cache for `max_length` does not fit. Lower `--max-length` (oga-chat) or `max_length` (Python). |
 | Your own program: `The requested API version [..] is not available ... ORT Version is: 1.17` | It loaded Windows' `System32\onnxruntime.dll`. Run the program from the folder with the package's DLLs (see [C/C++](#cc-the-oga-sdk)). |
@@ -408,11 +416,14 @@ On the build machine:
    into its `wheels\` subdirectory:
 
    ```powershell
-   pip download onnxruntime-genai==0.13.1 onnxruntime numpy --only-binary=:all: `
+   pip download onnxruntime-genai==0.20.0 onnxruntime numpy --only-binary=:all: `
      --platform win_amd64 --python-version 3.12 -d <oga>\wheels
    ```
 
    Repeat the `pip download` for each Python version to support.
+   If that OGA needs a newer ONNX Runtime than the hip-ep build ships
+   (OGA 0.20 needs 1.32), also extract the matching
+   `Microsoft.ML.OnnxRuntime` NuGet package into `<ort>`.
 2. Build hip-ep with `-DHIP_EP_BUILD_GGML_BACKEND=ON -DHIP_EP_OGA_DIR=<oga>`
    (the default build also produces `hipgpu.dll`, `onnxruntime.dll` and
    `hip-onnx-runner.exe`; `HIP_EP_OGA_DIR` adds `oga-chat.exe`), and a shared
@@ -426,8 +437,12 @@ On the build machine:
      -HipEpBin <hip-ep build>\bin `
      -RocmBin  <TheRock dist>\bin `
      -OgaDir   <oga> `
+     -OrtDir   <ort> `
      -Arch gfx1151 -Zip
    ```
+
+   `-OrtDir` is optional; without it the package ships the hip-ep build's
+   `onnxruntime.dll`.
 
 Build llama.cpp with `-DGGML_NATIVE=OFF -DGGML_AVX2=ON` so the CPU backend
 runs on other machines, and build hip-ep with `-DHIP_ARCHITECTURES=` the

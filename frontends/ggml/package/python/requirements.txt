@@ -1,4 +1,5 @@
 # Offline: pip install --no-index --find-links wheels onnxruntime-genai
 numpy
-onnxruntime>=1.24.4
-onnxruntime-genai>=0.13.1
+# onnxruntime-genai 0.20 needs ONNX Runtime API version 32.
+onnxruntime>=1.32.0
+onnxruntime-genai>=0.20.0

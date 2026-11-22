@@ -41,7 +41,8 @@ prompt per line and answers each; an empty line or end of input exits.
   --no-template         feed the prompt as is, without the chat template
   --cpu                 run on the CPU instead of the HIP EP
   --ep-lib PATH         HIP EP library (default: hipgpu.dll next to this exe)
-  --ep-name NAME        EP registration name (default AMDGPU)
+  --ep-name NAME        EP registration name (default AMDGPUExecutionProvider)
+  --provider NAME       provider selected in the model config (default AMDGPU)
   -q, --quiet           print only the generated text
 )";
 
@@ -50,7 +51,11 @@ struct Options {
   std::string prompt;
   std::string system;
   std::string epLib;
-  std::string epName = "AMDGPU";
+  // OGA attaches its AMDGPU device only to an EP registered under this name;
+  // under any other name model creation fails with "Failed to create
+  // allocator for AMDGPU".
+  std::string epName = "AMDGPUExecutionProvider";
+  std::string provider = "AMDGPU";
   // Contents of <model_dir>/chat_template.jinja; some exports keep the
   // template there instead of in tokenizer_config.json.
   std::string chatTemplate;
@@ -200,6 +205,8 @@ bool parseArgs(int argc, char **argv, Options &opt) {
       opt.epLib = value();
     } else if (a == "--ep-name") {
       opt.epName = value();
+    } else if (a == "--provider") {
+      opt.provider = value();
     } else if (a == "-q" || a == "--quiet") {
       opt.quiet = true;
     } else if (!a.empty() && a[0] == '-') {
@@ -250,7 +257,7 @@ int main(int argc, char **argv) {
     auto config = OgaConfig::Create(opt.modelDir.c_str());
     config->ClearProviders();
     if (!opt.cpu)
-      config->AppendProvider(opt.epName.c_str());
+      config->AppendProvider(opt.provider.c_str());
     auto model = OgaModel::Create(*config);
     auto tokenizer = OgaTokenizer::Create(*model);
     if (std::ifstream in(std::filesystem::path(opt.modelDir) /
@@ -260,7 +267,7 @@ int main(int argc, char **argv) {
     }
     if (!opt.quiet)
       std::fprintf(stderr, "[model loaded on %s in %.1f s]\n",
-                   opt.cpu ? "CPU" : opt.epName.c_str(),
+                   opt.cpu ? "CPU" : opt.provider.c_str(),
                    std::chrono::duration<double>(
                        std::chrono::steady_clock::now() - loadStart)
                        .count());
