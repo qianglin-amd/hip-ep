@@ -38,6 +38,11 @@ public:
   bool run(const std::vector<DeviceTensor> &inputs,
            const OutputAllocator &allocate, std::string &error);
 
+  // The stream (hipStream_t) the module issues its work on, or null for a
+  // module that does not publish it. While the caller captures this stream,
+  // run() records the work instead of executing it and does not synchronize.
+  void *stream() const;
+
   const std::string &key() const { return key_; }
 
 private:

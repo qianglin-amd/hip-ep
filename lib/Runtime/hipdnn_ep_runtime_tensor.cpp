@@ -645,6 +645,9 @@ int hipdnn_ep_stream_sync(RuntimeState *state) {
     (void)hipEventRecord(g_perf.d2h_end, stream);
   }
 
+  if (hipdnn_ep_stream_is_capturing(static_cast<hipStream_t>(state->stream)))
+    return 0;
+
   if (hipStreamSynchronize(static_cast<hipStream_t>(state->stream)) !=
       hipSuccess) {
     fprintf(stderr, "hipdnn_ep_stream_sync: stream sync failed\n");

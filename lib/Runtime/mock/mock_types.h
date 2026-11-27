@@ -17,6 +17,7 @@ typedef void *hipEvent_t;
 typedef void *hipblasLtHandle_t;
 typedef int hipError_t;
 typedef int hipblasStatus_t;
+typedef int hipStreamCaptureStatus;
 
 struct hipDeviceProp_t {
   char name[256];
@@ -36,6 +37,8 @@ struct hipDeviceProp_t {
 // op_profile.cpp). The mock hipEventCreateWithFlags ignores flags, so the
 // value is irrelevant -- it only needs to be a declared identifier.
 #define hipEventDisableSystemFence 0
+#define hipStreamCaptureStatusNone 0
+#define hipStreamCaptureStatusActive 1
 
 // Forward declarations for mock GPU functions (defined in mock_gpu.cpp)
 extern "C" hipError_t hipGetDeviceCount(int *count);
@@ -44,6 +47,8 @@ extern "C" hipError_t hipGetDeviceProperties(hipDeviceProp_t *prop, int device);
 extern "C" hipError_t hipStreamCreate(hipStream_t *stream);
 extern "C" hipError_t hipStreamDestroy(hipStream_t stream);
 extern "C" hipError_t hipStreamSynchronize(hipStream_t stream);
+extern "C" hipError_t hipStreamIsCapturing(hipStream_t stream,
+                                           hipStreamCaptureStatus *status);
 extern "C" hipError_t hipDeviceSynchronize();
 extern "C" hipError_t hipMalloc(void **ptr, size_t size);
 extern "C" hipError_t hipFree(void *ptr);

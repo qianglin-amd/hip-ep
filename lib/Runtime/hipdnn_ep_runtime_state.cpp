@@ -2252,6 +2252,10 @@ int hipdnn_ep_state_read_and_clear_error_flag(RuntimeState *state) {
             "hipdnn_ep_state_read_and_clear_error_flag: invalid state\n");
     return -1;
   }
+  // A recorded graph does not report device errors; the eager run that
+  // precedes a capture does.
+  if (hipdnn_ep_stream_is_capturing(state->stream))
+    return 0;
 
   int host_error = 0;
   hipError_t err =

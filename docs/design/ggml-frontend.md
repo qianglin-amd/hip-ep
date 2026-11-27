@@ -34,6 +34,7 @@ ggml-hipep  (frontends/ggml)                 ONNX Runtime plugin EP
 | Importer | `frontends/ggml/src/GgmlImporter.{h,cpp}` | Converts a run of ggml nodes into an ONNX-dialect `main_graph` plus the tensor bindings |
 | Engine | `frontends/ggml/src/HipEpEngine.{h,cpp}` | Compiles MLIR text with `CompilerDriver`, caches the bitcode in memory and on disk, JIT-loads it with `LlvmIrJit`, runs it with device pointers |
 | Side-effect kernels | `lib/Runtime/Kernels/hip/ggml_kernels.hip` | `hip_ggml_set_rows` and `hip_ggml_cpy` for in-place writes into persistent tensors |
+| llama.cpp routing patch | `frontends/ggml/patches/` | ggml registry change that sends the GPU of a llama.cpp ROCm build to HIP EP when `GGML_HIPEP=1` |
 
 The backend is an out-of-tree ggml backend DLL. A stock llama.cpp build loads
 it through the `GGML_BACKEND_PATH` environment variable, which
@@ -41,6 +42,30 @@ it through the `GGML_BACKEND_PATH` environment variable, which
 llama.cpp built with `GGML_BACKEND_DL=ON` calls `ggml_backend_load_all()` at
 start-up. A build with statically registered backends only calls it when a
 device is named on the command line, so pass `-dev HIPEP0` there.
+
+### Routing a llama.cpp ROCm build
+
+With the routing patch applied, a llama.cpp ROCm build runs the GPU on its own
+ROCm backend (`ROCm0`) by default, and on HIP EP when `GGML_HIPEP=1` is set.
+The application is unchanged: `llama-cli`, `llama-server`, `llama-bench` and
+every libllama app keep the llama.cpp runtime and only the ggml backend under
+it changes.
+
+With `GGML_HIPEP=1` the ggml registry loads `ggml-hipep` from
+`GGML_HIPEP_PATH` (the file or its directory), or else from the backend
+directory, the executable directory or the current directory. It then removes
+every other GPU device whose `device_id` matches a HIPEP device. `ggml-hipep`
+reports the PCI bus id in the format `ggml-cuda` uses, so `ROCm0` disappears
+and the GPU is listed and selected once, as `HIPEP0`, with no `-dev` argument.
+A backend left without devices is removed from the registry too. When
+`ggml-hipep` cannot be loaded the registry logs a warning and keeps the
+default backends.
+
+Both backends then live in one process and share its HIP runtime: the first
+`amdhip64` loaded, which is the copy next to the llama.cpp executables. The
+JIT resolves hipBLASLt as `hipblaslt.dll`, or else as the ROCm SDK's
+`libhipblaslt.dll`, so with only the llama.cpp ROCm runtime on `PATH` HIP EP
+uses that runtime's hipBLASLt.
 
 ## Execution model
 
@@ -95,13 +120,40 @@ write, the repeated layer body, and the last layer with the LM head.
 
 ### Stream ordering
 
-A compiled segment runs on its runtime state's stream and returns
-synchronized. Scratch copy-backs and native kernels are queued on the backend's
-own stream, in graph order, and that stream is drained before the next segment
-runs. The backend stream is a blocking stream, so it also orders against
-null-stream copies such as `cpy_tensor`. Device-to-device `hipMemcpy` does not
-block the host, so copies must not be left on the null stream while native
-kernels run on another stream.
+Native kernels, scratch copy-backs and recorded segments (see
+[HIP graphs](#hip-graphs)) are queued on the backend's own stream, in graph
+order, and `graph_compute` synchronizes it once at the end. A segment that
+runs eagerly uses its runtime state's stream and returns synchronized, so the
+backend stream is drained before it. The backend stream is a blocking stream,
+so it also orders against null-stream copies such as `cpy_tensor`.
+Device-to-device `hipMemcpy` does not block the host, so copies must not be
+left on the null stream while native kernels run on another stream.
+
+### HIP graphs
+
+Decode launches dozens of small kernels per segment, so launch overhead and
+the per-segment synchronization dominate once the host has to wait for each
+segment. Each plan step therefore records its segment into a HIP graph:
+
+1. The first two runs with a given set of addresses (every input, output and
+   the scratch buffer) execute eagerly. The first also performs one-time work
+   such as kernel autotuning, GEMM algorithm selection and pool growth; the
+   second gives the eager duration.
+2. The third run captures the module's stream (`hipStreamBeginCapture` in
+   thread-local mode) while calling `inference_compute`, instantiates the
+   graph and times one launch on the backend stream.
+3. Unless the graph is clearly slower than the eager run, later runs launch it
+   on the backend stream without synchronizing.
+
+The graph bakes in the addresses, so it is replayed only while they are
+unchanged; a step whose addresses change is recaptured, and after eight
+recaptures it stays eager. Freeing a backend buffer drops the plans and their
+graphs. A segment whose run synchronizes to read a device value back cannot be
+captured and stays eager. The runtime supports the capture by skipping, while
+its stream is capturing, the synchronization at the end of
+`inference_compute` and the device error-flag read (see
+[output-allocator-design.md](output-allocator-design.md)); the eager runs that
+precede a capture still report device errors.
 
 ### Views
 
@@ -189,6 +241,14 @@ cmake -B <build> -S . -DHIP_EP_BUILD_GGML_BACKEND=ON `
 cmake --build <build> --target ggml-hipep
 ```
 
+To route a llama.cpp ROCm build, apply the patch to the llama.cpp checkout,
+build llama.cpp with `-DGGML_HIP=ON -DGPU_TARGETS=<arch>`, and point
+`HIP_EP_GGML_BASE_LIBRARY` at that build's `ggml-base.lib`:
+
+```powershell
+git -C <llama.cpp> am <hip-ep>/frontends/ggml/patches/0001-ggml-route-GPUs-to-the-HIP-EP-backend.patch
+```
+
 `ggml-hipep.dll` is written next to `custom_kernels_<arch>.dll`, which it and
 the JIT load at run time. The HIP runtime DLLs (`amdhip64`, `hipblaslt`) must
 be on `PATH`, because llama.cpp loads the backend with a plain
@@ -213,13 +273,25 @@ llama-cli -m Llama-3.2-1B-Instruct-Q4_K_M.gguf -dev HIPEP0 -ngl 99 -fa on
 llama-server -m Llama-3.2-1B-Instruct-Q4_K_M.gguf -dev HIPEP0 -ngl 99 -fa on --port 8080
 ```
 
+On a llama.cpp ROCm build with the routing patch:
+
+```powershell
+llama-server -m Llama-3.2-1B-Instruct-Q4_K_M.gguf -ngl 99 -fa on --port 8080   # ROCm0
+$env:GGML_HIPEP = "1"
+$env:GGML_HIPEP_PATH = "<build>\bin"
+llama-server -m Llama-3.2-1B-Instruct-Q4_K_M.gguf -ngl 99 -fa on --port 8080   # HIPEP0
+```
+
 `-fa on`, `-fa off` and `-fa auto` all run on `HIPEP0`. llama-server's fused
 "flash attention over K/V rows" is reported as unsupported, and llama.cpp
 then disables that fusion and keeps regular flash attention.
 
 | Variable | Effect |
 |---|---|
-| `GGML_HIPEP_VERBOSE=1` | Log compiles, module load times, segments and unsupported ops; check for device faults after each module load |
+| `GGML_HIPEP=1` | With the routing patch, run the GPU on HIP EP instead of the llama.cpp ROCm backend |
+| `GGML_HIPEP_PATH` | With the routing patch, `ggml-hipep` or the directory that contains it |
+| `GGML_HIPEP_GRAPHS=0` | Run every segment eagerly instead of replaying HIP graphs |
+| `GGML_HIPEP_VERBOSE=1` | Log compiles, module load times, segments, unsupported ops and the eager and graph duration of each captured segment; check for device faults after each module load |
 | `GGML_HIPEP_DUMP=1` | Print each segment's MLIR |
 | `GGML_HIPEP_DUMP_GRAPH=1` | Print every node of each new graph with its kind and flags |
 | `GGML_HIPEP_CACHE_DIR` | Override the compile-cache directory |
@@ -267,7 +339,8 @@ requantized 8-bit layouts cannot match the CPU bit for bit.
 | 2 | `Q8_0` and `Q4_0` weights repacked in place into the `MatMulNBits` layout (same byte size) when uploaded; quantized `GET_ROWS` through `GatherBlockQuantized` | Done |
 | 3 | Mixed-bit GGUF: every ggml quantization with a dequantizer, through `get_alloc_size` repacking; `FLASH_ATTN_EXT` and `SOFT_MAX` with ALiBi, softcap and sinks; persistent JIT object cache | Done |
 | 4 | Symbolic `n_tokens` / `n_kv` dimensions so decode does not recompile as the cache grows; a fused flash-attention kernel instead of the decomposed f32 lowering; quantized KV caches | Planned |
-| 5 | Performance: one shared JIT runtime instead of one per module, fewer segments by sinking KV writes, a stream shared with llama.cpp, KV writes inside the compiled graph | Planned |
+| 5 | Performance: segments replayed as HIP graphs on the backend stream; routing from a llama.cpp ROCm build | Done |
+| 6 | Performance: one shared JIT runtime instead of one per module, fewer segments by sinking KV writes, KV writes inside the compiled graph, f32-activation weight matmuls without the cast round trip, deterministic GEMM algorithm selection | Planned |
 
 ## Limits
 
@@ -279,7 +352,17 @@ requantized 8-bit layouts cannot match the CPU bit for bit.
 - `MatMulNBits` shapes missing from the offline autotune table are tuned on
   the device the first time a process sees them; the tuning is not persisted.
 - Quantized KV caches (`-ctk` / `-ctv` other than f16, bf16 or f32) and
-  `FLASH_ATTN_EXT` over K/V rows run on the CPU backend.
+  `FLASH_ATTN_EXT` over K/V rows or with an indexed bias run on the CPU
+  backend.
+- Compiled modules are never freed. A process that compiles many hundreds of
+  distinct modules, such as a full `test-backend-ops -o FLASH_ATTN_EXT` or
+  `-o MUL_MAT` run, eventually writes outside a result (a `sentinel mismatch`)
+  and faults with `unspecified launch failure`; each of those cases passes
+  when run on its own.
+- hipBLASLt GEMM algorithms are chosen by timing a few runs of each candidate
+  on cache-hot data, so f16 and f32 GEMMs can pick a different algorithm in
+  each process. Decode of f16 weights can differ in speed by about 2x between
+  processes, and greedy output can differ when two tokens are nearly tied.
 - Unsupported ops report `false` from `supports_op` and run on the CPU backend
   through `ggml_backend_sched`. Unsupported quantized weights stay in their
   ggml layout and are copied to the CPU for those ops.

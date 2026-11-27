@@ -26,6 +26,9 @@
 
 namespace fs = std::filesystem;
 
+// lib/Runtime/tls_stream.cpp, shared with the JIT-compiled runtime.
+extern "C" void *hipdnn_ep_get_current_stream(void);
+
 namespace hipep_ggml {
 namespace {
 
@@ -138,6 +141,7 @@ struct CompiledModule::Impl {
   SetAllocFn setAlloc = nullptr;
   CleanupFn cleanup = nullptr;
   BeginFn begin = nullptr;
+  void *stream = nullptr;
 };
 
 CompiledModule::~CompiledModule() {
@@ -178,6 +182,8 @@ bool CompiledModule::run(const std::vector<DeviceTensor> &inputs,
   }
   return true;
 }
+
+void *CompiledModule::stream() const { return impl_->stream; }
 
 Engine &Engine::instance() {
   // Never destroyed: module cleanup at static-destruction time would run after
@@ -273,6 +279,11 @@ CompiledModule *Engine::get(const std::string &mlir, std::string &error) {
     error = "inference_init failed with code " + std::to_string(rc) +
             " (module " + key + ")";
     return nullptr;
+  }
+  // begin_compute publishes the state's stream.
+  if (impl->begin) {
+    impl->begin(impl->state);
+    impl->stream = hipdnn_ep_get_current_stream();
   }
   if (envFlag("GGML_HIPEP_VERBOSE"))
     std::fprintf(stderr, "[ggml-hipep] loaded %s in %.0f ms\n", key.c_str(),

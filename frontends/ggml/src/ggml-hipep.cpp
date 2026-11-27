@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -190,6 +192,9 @@ struct DeviceContext {
   std::string name;
   std::string description;
   std::string arch;
+  // Lower-case PCI bus id, formatted like ggml-cuda's, so that llama.cpp
+  // recognizes the ROCm backend's device as the same GPU.
+  std::string pciBusId;
   ggml_backend_buffer_type buft{};
   ggml_backend_device device{};
 };
@@ -414,6 +419,25 @@ struct InputBinding {
   int rope = -1; // backend rope-table index
 };
 
+// A segment run recorded as a HIP graph. The graph bakes in every address the
+// run reads or writes, so it is replayed only while they are unchanged.
+struct SegmentGraph {
+  std::vector<const void *> addresses;
+  hipGraphExec_t exec = nullptr;
+  // Eager runs with `addresses`, and the duration of the last one.
+  int eagerRuns = 0;
+  double eagerMs = 0;
+  int captures = 0;
+  bool disabled = false;
+
+  void reset() {
+    if (exec)
+      (void)hipGraphExecDestroy(exec);
+    exec = nullptr;
+  }
+  ~SegmentGraph() { reset(); }
+};
+
 struct Step {
   bool native = false;
   int node = -1; // native node
@@ -422,6 +446,7 @@ struct Step {
   std::vector<InputBinding> inputs;
   std::vector<TensorRef> outputs;
   std::vector<std::pair<TensorRef, size_t>> copies;
+  std::unique_ptr<SegmentGraph> graph = std::make_unique<SegmentGraph>();
 };
 
 struct Plan {
@@ -646,7 +671,7 @@ bool buildPlan(BackendContext *ctx, ggml_cgraph *graph, Plan &plan,
       Step step;
       step.native = true;
       step.node = gs.node;
-      plan.steps.push_back(step);
+      plan.steps.push_back(std::move(step));
       continue;
     }
     Segment seg;
@@ -748,8 +773,159 @@ bool overlaps(const void *a, size_t an, const void *b, size_t bn) {
   return pa < pb + bn && pb < pa + an;
 }
 
-bool runSegment(BackendContext *ctx, ggml_cgraph *graph, const Step &step,
-                std::string &error) {
+// Records one run of `module` into a HIP graph instead of executing it.
+// Returns null when the run cannot be captured, for example because it
+// synchronizes to read a device value back.
+hipGraph_t captureSegment(CompiledModule *module,
+                          const std::vector<DeviceTensor> &inputs,
+                          const OutputAllocator &allocate, std::string &why) {
+  auto *stream = static_cast<hipStream_t>(module->stream());
+  if (!stream) {
+    why = "module does not publish its stream";
+    return nullptr;
+  }
+  if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) !=
+      hipSuccess) {
+    why = std::string("hipStreamBeginCapture failed: ") +
+          hipGetErrorString(hipGetLastError());
+    return nullptr;
+  }
+  const bool ran = module->run(inputs, allocate, why);
+  hipGraph_t recorded = nullptr;
+  const hipError_t end = hipStreamEndCapture(stream, &recorded);
+  // A failed capture leaves its error in the last-error slot.
+  (void)hipGetLastError();
+  if (ran && end == hipSuccess && recorded)
+    return recorded;
+  if (recorded)
+    (void)hipGraphDestroy(recorded);
+  if (ran)
+    why = std::string("hipStreamEndCapture failed: ") + hipGetErrorString(end);
+  return nullptr;
+}
+
+bool graphsEnabled() {
+  static const bool enabled = [] {
+    const char *v = std::getenv("GGML_HIPEP_GRAPHS");
+    return !v || std::string(v) != "0";
+  }();
+  return enabled;
+}
+
+double msSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+// Runs a compiled segment. Runs with a new set of addresses execute the module
+// eagerly on its own stream; the first also performs one-time work such as
+// kernel autotuning and pool growth, the second gives the eager duration. The
+// third records the run into a HIP graph and times one launch. Unless the
+// graph is clearly slower, later runs launch it on the backend stream without
+// synchronizing; otherwise the segment stays eager. `pending` tracks
+// unfinished work on the backend stream, which an eager run has to wait for.
+bool executeSegment(BackendContext *ctx, Step &step,
+                    const std::vector<DeviceTensor> &inputs,
+                    const std::vector<const ggml_tensor *> &outputs,
+                    const OutputAllocator &allocate, bool traced, bool &pending,
+                    std::string &error) {
+  SegmentGraph &g = *step.graph;
+  std::vector<const void *> addresses;
+  addresses.reserve(inputs.size() + outputs.size() + 1);
+  for (const DeviceTensor &t : inputs)
+    addresses.push_back(t.data);
+  for (const ggml_tensor *t : outputs)
+    addresses.push_back(t->data);
+  addresses.push_back(ctx->scratch);
+
+  auto drain = [&] {
+    if (pending)
+      HIPEP_CHECK(hipStreamSynchronize(ctx->stream));
+    pending = false;
+  };
+  auto launch = [&] {
+    if (hipGraphLaunch(g.exec, ctx->stream) == hipSuccess)
+      return true;
+    error = std::string("hipGraphLaunch failed: ") +
+            hipGetErrorString(hipGetLastError());
+    return false;
+  };
+
+  // A segment whose addresses keep changing would pay for a capture per run.
+  constexpr int kMaxCaptures = 8;
+  const bool sameAddresses = g.addresses == addresses;
+  if (!sameAddresses) {
+    if (g.exec && ++g.captures >= kMaxCaptures)
+      g.disabled = true;
+    g.reset();
+    g.eagerRuns = 0;
+    g.addresses = std::move(addresses);
+  }
+  const bool useGraph = graphsEnabled() && !traced && !g.disabled;
+  if (useGraph && g.exec) {
+    if (!launch())
+      return false;
+    pending = true;
+    return true;
+  }
+  if (useGraph && g.eagerRuns >= 2) {
+    std::string why;
+    if (hipGraph_t recorded =
+            captureSegment(step.module, inputs, allocate, why)) {
+      if (hipGraphInstantiate(&g.exec, recorded, nullptr, nullptr, 0) !=
+              hipSuccess ||
+          hipGraphUpload(g.exec, ctx->stream) != hipSuccess) {
+        g.reset();
+        (void)hipGetLastError();
+        why = "cannot instantiate the graph of module " + step.module->key();
+      }
+      (void)hipGraphDestroy(recorded);
+    }
+    bool launched = false;
+    if (g.exec) {
+      drain();
+      const auto start = std::chrono::steady_clock::now();
+      if (!launch())
+        return false;
+      HIPEP_CHECK(hipStreamSynchronize(ctx->stream));
+      const double graphMs = msSince(start);
+      launched = true;
+      // The timed launch synchronizes, so it does not show that a graph also
+      // lets the host queue the following work; keep the graph unless it is
+      // clearly slower.
+      if (graphMs > 1.25 * g.eagerMs) {
+        g.reset();
+        why = "its graph is slower";
+      }
+      if (verbose())
+        std::fprintf(stderr,
+                     "[ggml-hipep] segment [%d, %d): eager %.3f ms, graph "
+                     "%.3f ms\n",
+                     step.begin, step.end, g.eagerMs, graphMs);
+    }
+    if (!g.exec) {
+      g.disabled = true;
+      if (verbose())
+        std::fprintf(stderr, "[ggml-hipep] segment [%d, %d) runs eagerly: %s\n",
+                     step.begin, step.end, why.c_str());
+    }
+    // The timed launch already produced the results.
+    if (launched)
+      return true;
+  }
+
+  drain();
+  const auto start = std::chrono::steady_clock::now();
+  if (!step.module->run(inputs, allocate, error))
+    return false;
+  g.eagerMs = msSince(start);
+  ++g.eagerRuns;
+  return true;
+}
+
+bool runSegment(BackendContext *ctx, ggml_cgraph *graph, Step &step,
+                bool &pending, std::string &error) {
   std::vector<DeviceTensor> inputs;
   std::vector<std::pair<const void *, size_t>> inputRanges;
   for (const InputBinding &b : step.inputs) {
@@ -832,7 +1008,8 @@ bool runSegment(BackendContext *ctx, ggml_cgraph *graph, const Step &step,
       return static_cast<char *>(ctx->scratch) + scratchOffset[idx];
     return root->data;
   };
-  if (envFlag("GGML_HIPEP_TRACE_MEMORY")) {
+  static const bool traceMemory = envFlag("GGML_HIPEP_TRACE_MEMORY");
+  if (traceMemory) {
     std::fprintf(stderr, "[ggml-hipep] run [%d, %d)\n", step.begin, step.end);
     for (const InputBinding &b : step.inputs)
       if (b.kind == SegmentInput::Kind::Tensor) {
@@ -847,7 +1024,7 @@ bool runSegment(BackendContext *ctx, ggml_cgraph *graph, const Step &step,
   }
   // Debug aid: report inputs the compiled segment modified.
   std::vector<std::pair<const ggml_tensor *, std::vector<uint8_t>>> before;
-  if (envFlag("GGML_HIPEP_TRACE_MEMORY")) {
+  if (traceMemory) {
     for (const InputBinding &b : step.inputs) {
       if (b.kind != SegmentInput::Kind::Tensor)
         continue;
@@ -860,7 +1037,8 @@ bool runSegment(BackendContext *ctx, ggml_cgraph *graph, const Step &step,
       before.push_back({t, std::move(host)});
     }
   }
-  if (!step.module->run(inputs, allocate, error))
+  if (!executeSegment(ctx, step, inputs, outputs, allocate, traceMemory,
+                      pending, error))
     return false;
   for (const auto &[t, host] : before) {
     auto seen = ctx->traceSeen.find(t);
@@ -891,8 +1069,8 @@ bool runSegment(BackendContext *ctx, ggml_cgraph *graph, const Step &step,
     error = "compiled output size does not match the ggml tensor";
     return false;
   }
-  // Queued on the backend stream so the native kernels that follow see them;
-  // the caller synchronizes before the next segment runs.
+  // Queued on the backend stream so the native kernels and segments that
+  // follow see them.
   for (size_t i = 0; i < outputs.size(); ++i)
     if (scratchOffset[i] != SIZE_MAX)
       HIPEP_CHECK(hipMemcpyAsync(
@@ -946,11 +1124,11 @@ ggml_status backendGraphCompute(ggml_backend_t backend, ggml_cgraph *graph) {
     it = ctx->plans.emplace(key, std::move(plan)).first;
   }
   ctx->traceSeen.clear();
-  // Copy-backs and native kernels are queued on ctx->stream; compiled
-  // segments run on their own stream and return synchronized, so the backend
-  // stream is drained before each segment.
+  // Native kernels, copy-backs and recorded segments are queued on
+  // ctx->stream. A segment that runs eagerly uses its module's stream and
+  // returns synchronized, so it first drains ctx->stream.
   bool pending = false;
-  for (const Step &step : it->second->steps) {
+  for (Step &step : it->second->steps) {
     std::string error;
     if (step.native) {
       if (!runNative(ctx, ggml_graph_node(graph, step.node), error)) {
@@ -960,11 +1138,7 @@ ggml_status backendGraphCompute(ggml_backend_t backend, ggml_cgraph *graph) {
       pending = true;
       continue;
     }
-    if (pending) {
-      HIPEP_CHECK(hipStreamSynchronize(ctx->stream));
-      pending = false;
-    }
-    if (!runSegment(ctx, graph, step, error)) {
+    if (!runSegment(ctx, graph, step, pending, error)) {
       logError("segment [%d, %d) failed: %s", step.begin, step.end,
                error.c_str());
       return GGML_STATUS_FAILED;
@@ -1030,7 +1204,9 @@ void devProps(ggml_backend_dev_t dev, ggml_backend_dev_props *props) {
   props->name = devName(dev);
   props->description = devDescription(dev);
   props->type = devType(dev);
-  props->device_id = nullptr;
+  props->device_id = deviceOf(dev)->pciBusId.empty()
+                         ? nullptr
+                         : deviceOf(dev)->pciBusId.c_str();
   devMemory(dev, &props->memory_free, &props->memory_total);
   props->caps = {/* async */ false, /* host_buffer */ false,
                  /* buffer_from_host_ptr */ false, /* events */ false,
@@ -1146,6 +1322,12 @@ ggml_backend_reg_t hipepReg() {
         dev->arch = dev->arch.substr(0, dev->arch.find(':'));
       } else {
         dev->description = "HIP EP device";
+      }
+      char busId[32] = {};
+      if (hipDeviceGetPCIBusId(busId, sizeof(busId), i) == hipSuccess) {
+        dev->pciBusId = busId;
+        for (char &c : dev->pciBusId)
+          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
       }
       dev->buft = {kBuftInterface, &dev->device, dev.get()};
       dev->device = {kDeviceInterface, &reg, dev.get()};

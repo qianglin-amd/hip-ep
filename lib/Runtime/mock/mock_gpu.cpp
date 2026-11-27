@@ -77,6 +77,12 @@ extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
   return hipSuccess;
 }
 
+extern "C" hipError_t hipStreamIsCapturing(hipStream_t,
+                                           hipStreamCaptureStatus *status) {
+  *status = hipStreamCaptureStatusNone;
+  return hipSuccess;
+}
+
 extern "C" hipError_t hipDeviceSynchronize() {
   MOCK_PRINT("[MOCK] hipDeviceSynchronize()\n");
   return hipSuccess;

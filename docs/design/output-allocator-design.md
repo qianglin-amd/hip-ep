@@ -283,6 +283,8 @@ MlirCustomOp::Compute(context)
    └─ #ifndef BUILD_MOCK_RUNTIME: pending_d2h -> blocking hipMemcpy(host <- GPU scratch)
 ```
 
+While an embedder captures the state's stream into a HIP graph (the ggml frontend does, see [ggml-frontend.md](ggml-frontend.md#hip-graphs)), `hipdnn_ep_stream_sync` and `hipdnn_ep_state_read_and_clear_error_flag` skip their host synchronization and device-flag read, so the call records the GPU work instead of completing it. The ONNX Runtime EP never captures, so for it `inference_compute` always returns with all GPU writes complete.
+
 Note the `main_graph` / `main_graph_internal` split (from `convert-hip-to-llvm`): `main_graph` is a thin wrapper that bridges the runtime's `(ctx, inputs)` ABI to the exploded-descriptor ABI of the body, then **discards** the body's by-value return — the real output reaches the EP through the `hipdnn_ep_alloc_output` callback, not the return value.
 
 **Status: implemented.** The illustrative pseudocode above is realized by these files:

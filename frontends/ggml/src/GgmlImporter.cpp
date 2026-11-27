@@ -1261,6 +1261,8 @@ bool canExecuteNode(const ggml_tensor *node, std::string *reason) {
     const ggml_tensor *mask = node->src[3];
     if (node->src[5])
       return no("FLASH_ATTN_EXT with kv rows");
+    if (ggml_get_op_params_i32(node, 5) != 0)
+      return no("FLASH_ATTN_EXT with indexed bias");
     if (!isFloat(q->type) || !isFloat(k->type) || !isFloat(v->type))
       return no("FLASH_ATTN_EXT type");
     if (k->ne[2] == 0 || q->ne[2] % k->ne[2] != 0 || k->ne[3] != q->ne[3] ||

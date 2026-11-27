@@ -1,0 +1,169 @@
+From 2f22ee2d55e90ce3f7caf88e157f2cff8833b2b2 Mon Sep 17 00:00:00 2001
+From: Qiang Lin <qiang.lin@amd.com>
+Date: Fri, 27 Nov 2026 04:09:45 -0600
+Subject: [PATCH] ggml : route GPUs to the HIP EP backend with GGML_HIPEP=1
+
+llama.cpp keeps its ROCm backend by default. With GGML_HIPEP=1 the registry loads the out-of-tree HIP EP backend (ggml-hipep from GGML_HIPEP_PATH, the backend directory, the executable directory or the current directory) and removes every other GPU device with the same PCI bus id, so the GPU is used once, as HIPEP0. When the backend cannot be loaded the default backends are kept.
+---
+ ggml/src/ggml-backend-reg.cpp | 131 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 131 insertions(+)
+
+diff --git a/ggml/src/ggml-backend-reg.cpp b/ggml/src/ggml-backend-reg.cpp
+index c3bc92679..aa5a11026 100644
+--- a/ggml/src/ggml-backend-reg.cpp
++++ b/ggml/src/ggml-backend-reg.cpp
+@@ -171,8 +171,13 @@ struct ggml_backend_registry {
+ #ifdef GGML_USE_CPU
+         register_backend(ggml_backend_cpu_reg());
+ #endif
++        route_to_hipep();
+     }
+ 
++    // GGML_HIPEP=1 runs GPUs through the out-of-tree HIP EP backend (ggml-hipep) instead of the built-in backend
++    void route_to_hipep();
++    bool hipep_unavailable = false;
++
+     ~ggml_backend_registry() {
+         // FIXME: backends cannot be safely unloaded without a function to destroy all the backend resources,
+         // since backend threads may still be running and accessing resources from the dynamic library
+@@ -477,6 +482,131 @@ static fs::path backend_filename_extension() {
+ #endif
+ }
+ 
++static bool env_flag_enabled(const char * name) {
++    const char * value = std::getenv(name);
++    if (value == nullptr) {
++        return false;
++    }
++    for (const char * on : { "1", "on", "true", "yes" }) {
++        if (striequals(value, on)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static std::vector<fs::path> hipep_backend_candidates() {
++    const fs::path filename = backend_filename_prefix().native() + fs::u8path("hipep").native() + backend_filename_extension().native();
++    std::vector<fs::path> candidates;
++    if (const char * path = std::getenv("GGML_HIPEP_PATH")) {
++        std::error_code ec;
++        const fs::path user_path = fs::u8path(path);
++        candidates.push_back(fs::is_directory(user_path, ec) ? user_path / filename : user_path);
++        return candidates;
++    }
++#ifdef GGML_BACKEND_DIR
++    candidates.push_back(fs::u8path(GGML_BACKEND_DIR) / filename);
++#endif
++    candidates.push_back(get_executable_path() / filename);
++    std::error_code ec;
++    const fs::path cwd = fs::current_path(ec);
++    if (!ec) {
++        candidates.push_back(cwd / filename);
++    }
++    for (size_t i = candidates.size(); i-- > 1;) {
++        for (size_t j = 0; j < i; j++) {
++            if (fs::equivalent(candidates[i].parent_path(), candidates[j].parent_path(), ec)) {
++                candidates.erase(candidates.begin() + i);
++                break;
++            }
++        }
++    }
++    return candidates;
++}
++
++// The HIP EP backend sees the same physical GPUs as the built-in ROCm backend. Each device that HIPEP reports
++// (matched by PCI bus id) is removed from the other backends, so that llama.cpp uses it once, through HIPEP.
++// When HIPEP cannot be loaded the default backends are kept.
++void ggml_backend_registry::route_to_hipep() {
++    if (hipep_unavailable || !env_flag_enabled("GGML_HIPEP")) {
++        return;
++    }
++
++    ggml_backend_reg_t hipep = nullptr;
++    for (const auto & entry : backends) {
++        if (striequals(ggml_backend_reg_name(entry.reg), "HIPEP")) {
++            hipep = entry.reg;
++        }
++    }
++    if (hipep == nullptr) {
++        std::vector<fs::path> candidates = hipep_backend_candidates();
++        for (const fs::path & path : candidates) {
++            std::error_code ec;
++            if (fs::exists(path, ec)) {
++                hipep = load_backend(path, false);
++                break;
++            }
++        }
++        if (hipep == nullptr) {
++            hipep_unavailable = true;
++            std::string tried;
++            for (const fs::path & path : candidates) {
++                tried += (tried.empty() ? "" : ", ") + path_str(path);
++            }
++            GGML_LOG_WARN("%s: GGML_HIPEP is set but the HIP EP backend could not be loaded (tried %s), using the default "
++                          "backends; set GGML_HIPEP_PATH to ggml-hipep or the directory that contains it\n",
++                          __func__, tried.c_str());
++            return;
++        }
++    }
++
++    std::vector<std::string> hipep_ids;
++    for (size_t i = 0; i < ggml_backend_reg_dev_count(hipep); i++) {
++        ggml_backend_dev_props props;
++        ggml_backend_dev_get_props(ggml_backend_reg_dev_get(hipep, i), &props);
++        if (props.device_id) {
++            hipep_ids.emplace_back(props.device_id);
++        }
++    }
++    if (hipep_ids.empty()) {
++        GGML_LOG_WARN("%s: GGML_HIPEP: the HIP EP backend reports no device ids, other backends keep their devices\n", __func__);
++    }
++
++    auto routed = [&](ggml_backend_dev_t dev) {
++        if (ggml_backend_dev_backend_reg(dev) == hipep) {
++            return false;
++        }
++        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
++        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            return false;
++        }
++        ggml_backend_dev_props props;
++        ggml_backend_dev_get_props(dev, &props);
++        if (!props.device_id || std::find(hipep_ids.begin(), hipep_ids.end(), props.device_id) == hipep_ids.end()) {
++            return false;
++        }
++        GGML_LOG_INFO("route_to_hipep: GGML_HIPEP: device %s (%s) runs on the HIP EP backend\n",
++                      ggml_backend_dev_name(dev), props.device_id);
++        return true;
++    };
++    devices.erase(std::remove_if(devices.begin(), devices.end(), routed), devices.end());
++
++    // drop the backends whose devices all moved to HIPEP, so that they are not listed or selected by name
++    backends.erase(std::remove_if(backends.begin(), backends.end(), [&](ggml_backend_reg_entry & entry) {
++        const size_t n_dev = ggml_backend_reg_dev_count(entry.reg);
++        if (entry.reg == hipep || n_dev == 0) {
++            return false;
++        }
++        for (size_t i = 0; i < n_dev; i++) {
++            if (std::find(devices.begin(), devices.end(), ggml_backend_reg_dev_get(entry.reg, i)) != devices.end()) {
++                return false;
++            }
++        }
++        entry.handle.release(); // NOLINT: the library may already be in use, see ~ggml_backend_registry
++        return true;
++    }), backends.end());
++}
++
+ static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent, const char * user_search_path) {
+     // enumerate all the files that match [lib]ggml-name-*.[so|dll] in the search paths
+     const fs::path name_path = fs::u8path(name);
+@@ -596,4 +726,5 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
+     if (backend_path) {
+         ggml_backend_load(backend_path);
+     }
++    get_reg().route_to_hipep();
+ }
+-- 
+2.54.0.windows.1
+

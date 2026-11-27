@@ -389,4 +389,13 @@ hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
 
+// True while an embedder records `stream` into a HIP graph. Host
+// synchronization and host reads of device results are not possible then;
+// the embedder synchronizes after it launches the graph.
+inline bool hipdnn_ep_stream_is_capturing(hipStream_t stream) {
+  hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+  return hipStreamIsCapturing(stream, &status) == hipSuccess &&
+         status != hipStreamCaptureStatusNone;
+}
+
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H
