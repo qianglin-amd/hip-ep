@@ -260,7 +260,12 @@ package from a llama.cpp build, the backend, the ONNX Runtime plugin EP
 GenAI with `oga-chat` (built when `HIP_EP_OGA_DIR` names an OGA
 distribution), its C/C++ SDK and Python wheels, the TheRock runtime libraries
 (with the hipBLASLt Tensile data for one architecture) and the MSVC runtime.
-It adds launchers that set `GGML_BACKEND_PATH` and pass `-dev HIPEP0`, and
+It takes the ROCm DLLs by following the imports of the packaged binaries
+through the `-RocmBin` directories. From a llama.cpp ROCm build with the
+routing patch, the GGUF tools run on ROCm by default and on HIP EP with
+`GGML_HIPEP=1`, and the package ships that build's ROCm libraries and their
+kernel data. From a CPU-only llama.cpp build, the launchers set
+`GGML_BACKEND_PATH` and pass `-dev HIPEP0`. It also adds
 Python helpers that register `hipgpu.dll` with ONNX Runtime and ONNX Runtime
 GenAI. The `README.md` next to the script is the
 package's user guide.
