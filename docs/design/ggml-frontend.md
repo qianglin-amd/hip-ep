@@ -229,6 +229,16 @@ objects. A plan cache keyed by the graph's structure skips importing when
 llama.cpp submits a graph with the same topology and shapes. Plans and RoPE
 tables refer to tensors by address, so freeing any backend buffer drops them.
 
+Plans own their compiled modules; the engine only keeps weak references, so
+a module, with its runtime state (stream, hipBLASLt handle, memory pools), is
+released when no plan uses it and is loaded again from the disk cache when a
+later plan needs it. Every new KV length of a long prompt or generation makes
+a new plan whose pools are sized for it, so the cache is bounded: before a
+new plan is built, the least recently used plans are released while there
+are `GGML_HIPEP_MAX_PLANS` (default 8) or more, or while free device memory
+is less than 1.25 times what the previous new plan took in its first run
+plus 256 MiB.
+
 ## Building
 
 The backend must be built against the ggml headers and the `ggml-base`
@@ -296,6 +306,7 @@ then disables that fusion and keeps regular flash attention.
 | `GGML_HIPEP=1` | With the routing patch, run the GPU on HIP EP instead of the llama.cpp ROCm backend |
 | `GGML_HIPEP_PATH` | With the routing patch, `ggml-hipep` or the directory that contains it |
 | `GGML_HIPEP_GRAPHS=0` | Run every segment eagerly instead of replaying HIP graphs |
+| `GGML_HIPEP_MAX_PLANS=<n>` | Keep at most `n` graph plans (default 8); see [Compile cache](#compile-cache) |
 | `GGML_HIPEP_VERBOSE=1` | Log compiles, module load times, segments, unsupported ops and the eager and graph duration of each captured segment; check for device faults after each module load |
 | `GGML_HIPEP_DUMP=1` | Print each segment's MLIR |
 | `GGML_HIPEP_DUMP_GRAPH=1` | Print every node of each new graph with its kind and flags |
@@ -333,8 +344,9 @@ whole graph on `HIPEP0` with `-fa on`):
 The CPU backend quantizes activations to 8 bits for quantized dot products,
 while `MatMulNBits` uses f16 activations, so quantized models differ slightly
 in both directions. For the same reason `test-backend-ops` reports small
-tolerance misses for `Q4_1` and `Q5_0` `MUL_MAT`, and `GET_ROWS` from the
-requantized 8-bit layouts cannot match the CPU bit for bit.
+tolerance misses for `MUL_MAT` with `Q4_1`, `Q5_0`, `Q5_K` and the 1- to
+3-bit types (`Q2_K`, `Q3_K`, `IQ1_*`, `IQ2_*`, `IQ3_S`), and `GET_ROWS` from
+the requantized 8-bit layouts cannot match the CPU bit for bit.
 
 ## Phases
 
@@ -350,8 +362,13 @@ requantized 8-bit layouts cannot match the CPU bit for bit.
 ## Limits
 
 - Shapes are static per compiled module. llama.cpp pads the KV length to 256,
-  so decode recompiles only when the padded length grows. Prefill compiles once
-  per prompt length.
+  so decode recompiles only when the padded length grows. Each ubatch of a
+  prompt sees a longer KV cache, so a long prompt builds, compiles or loads a
+  new plan of about five modules per ubatch, which dominates its prefill time.
+- Attention is decomposed and materializes the f32 scores of a ubatch against
+  the whole KV cache for every head. With 512-token ubatches a plan at a KV
+  length of 16k takes about 13 GiB; lower `-ub` for long contexts on devices
+  with less memory.
 - Every compiled module links its own copy of the runtime. With the object
   cache warm that costs about a quarter of a second per module on first use.
 - `MatMulNBits` shapes missing from the offline autotune table are tuned on
@@ -359,11 +376,6 @@ requantized 8-bit layouts cannot match the CPU bit for bit.
 - Quantized KV caches (`-ctk` / `-ctv` other than f16, bf16 or f32) and
   `FLASH_ATTN_EXT` over K/V rows or with an indexed bias run on the CPU
   backend.
-- Compiled modules are never freed. A process that compiles many hundreds of
-  distinct modules, such as a full `test-backend-ops -o FLASH_ATTN_EXT` or
-  `-o MUL_MAT` run, eventually writes outside a result (a `sentinel mismatch`)
-  and faults with `unspecified launch failure`; each of those cases passes
-  when run on its own.
 - hipBLASLt GEMM algorithms are chosen by timing a few runs of each candidate
   on cache-hot data, so f16 and f32 GEMMs can pick a different algorithm in
   each process. Decode of f16 weights can differ in speed by about 2x between

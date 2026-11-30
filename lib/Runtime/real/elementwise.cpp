@@ -123,20 +123,16 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   const bool lhs_empty = (lhs_n == 0 || lhs_c == 0 || lhs_h == 0 || lhs_w == 0);
   const bool rhs_empty = (rhs_n == 0 || rhs_c == 0 || rhs_h == 0 || rhs_w == 0);
   if (out_empty || lhs_empty || rhs_empty) {
-    static int dbg_count = 0;
-    if (dbg_count++ < 4) {
-      fprintf(stderr,
-              "[elementwise-empty] op=%s dtype=%s "
-              "lhs=[%lld,%lld,%lld,%lld]%s "
-              "rhs=[%lld,%lld,%lld,%lld]%s "
-              "out=[%lld,%lld,%lld,%lld]%s\n",
-              op_name, type_name, (long long)lhs_n, (long long)lhs_c,
-              (long long)lhs_h, (long long)lhs_w, lhs_empty ? "(E)" : "",
-              (long long)rhs_n, (long long)rhs_c, (long long)rhs_h,
-              (long long)rhs_w, rhs_empty ? "(E)" : "", (long long)out_n,
-              (long long)out_c, (long long)out_h, (long long)out_w,
-              out_empty ? "(E)" : "");
-    }
+    RUNTIME_DEBUG_LOG(
+        "[elementwise-empty] op=%s dtype=%s "
+        "lhs=[%lld,%lld,%lld,%lld]%s "
+        "rhs=[%lld,%lld,%lld,%lld]%s "
+        "out=[%lld,%lld,%lld,%lld]%s\n",
+        op_name, type_name, (long long)lhs_n, (long long)lhs_c,
+        (long long)lhs_h, (long long)lhs_w, lhs_empty ? "(E)" : "",
+        (long long)rhs_n, (long long)rhs_c, (long long)rhs_h, (long long)rhs_w,
+        rhs_empty ? "(E)" : "", (long long)out_n, (long long)out_c,
+        (long long)out_h, (long long)out_w, out_empty ? "(E)" : "");
     if (out_empty)
       return 0;
     int64_t elem_size = hipdnn_ep_datatype_size(data_type);

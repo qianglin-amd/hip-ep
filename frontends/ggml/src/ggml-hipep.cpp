@@ -442,7 +442,7 @@ struct Step {
   bool native = false;
   int node = -1; // native node
   int begin = 0, end = 0;
-  CompiledModule *module = nullptr;
+  std::shared_ptr<CompiledModule> module;
   std::vector<InputBinding> inputs;
   std::vector<TensorRef> outputs;
   std::vector<std::pair<TensorRef, size_t>> copies;
@@ -451,7 +451,30 @@ struct Step {
 
 struct Plan {
   std::vector<Step> steps;
+  uint64_t lastUse = 0;
 };
+
+// Plans kept per backend. Each plan holds its compiled modules, whose memory
+// pools are sized for the plan's shapes, and every new KV length of a long
+// prompt or a long generation makes a new plan. Old plans are released when
+// there are more than this many, or when device memory runs low.
+size_t maxPlans() {
+  static const size_t n = [] {
+    const char *v = std::getenv("GGML_HIPEP_MAX_PLANS");
+    const long long parsed = v ? std::atoll(v) : 0;
+    return parsed > 0 ? static_cast<size_t>(parsed) : size_t{8};
+  }();
+  return n;
+}
+
+size_t freeDeviceMemory() {
+  size_t freeMem = 0, totalMem = 0;
+  if (hipMemGetInfo(&freeMem, &totalMem) != hipSuccess) {
+    (void)hipGetLastError();
+    return SIZE_MAX;
+  }
+  return freeMem;
+}
 
 struct RopeTable {
   RopeTableSpec spec;
@@ -463,6 +486,10 @@ struct BackendContext {
   DeviceContext *device = nullptr;
   hipStream_t stream = nullptr;
   std::unordered_map<uint64_t, std::unique_ptr<Plan>> plans;
+  uint64_t useClock = 0;
+  // Device memory the most recent new plan took in its first run; the next
+  // plan, usually for a slightly longer KV cache, needs about as much.
+  size_t lastPlanBytes = 0;
   std::vector<RopeTable> ropes;
   uint64_t generation = 0;
   // GGML_HIPEP_TRACE_MEMORY: input contents at their last read in this graph.
@@ -872,7 +899,7 @@ bool executeSegment(BackendContext *ctx, Step &step,
   if (useGraph && g.eagerRuns >= 2) {
     std::string why;
     if (hipGraph_t recorded =
-            captureSegment(step.module, inputs, allocate, why)) {
+            captureSegment(step.module.get(), inputs, allocate, why)) {
       if (hipGraphInstantiate(&g.exec, recorded, nullptr, nullptr, 0) !=
               hipSuccess ||
           hipGraphUpload(g.exec, ctx->stream) != hipSuccess) {
@@ -1114,7 +1141,24 @@ ggml_status backendGraphCompute(ggml_backend_t backend, ggml_cgraph *graph) {
   }
   const uint64_t key = fingerprint(graph);
   auto it = ctx->plans.find(key);
+  size_t freeBeforeNewPlan = 0;
   if (it == ctx->plans.end()) {
+    // Release the least recently used plans first, so that their modules'
+    // memory is free before the new plan's modules allocate theirs.
+    const size_t need =
+        ctx->lastPlanBytes + ctx->lastPlanBytes / 4 + (size_t{256} << 20);
+    size_t freeMem = freeDeviceMemory();
+    while (!ctx->plans.empty() &&
+           (ctx->plans.size() >= maxPlans() || freeMem < need)) {
+      auto oldest =
+          std::min_element(ctx->plans.begin(), ctx->plans.end(),
+                           [](const auto &a, const auto &b) {
+                             return a.second->lastUse < b.second->lastUse;
+                           });
+      ctx->plans.erase(oldest);
+      freeMem = freeDeviceMemory();
+    }
+    freeBeforeNewPlan = freeMem;
     auto plan = std::make_unique<Plan>();
     std::string error;
     if (!buildPlan(ctx, graph, *plan, error)) {
@@ -1123,6 +1167,8 @@ ggml_status backendGraphCompute(ggml_backend_t backend, ggml_cgraph *graph) {
     }
     it = ctx->plans.emplace(key, std::move(plan)).first;
   }
+  const bool newPlan = it->second->lastUse == 0;
+  it->second->lastUse = ++ctx->useClock;
   ctx->traceSeen.clear();
   // Native kernels, copy-backs and recorded segments are queued on
   // ctx->stream. A segment that runs eagerly uses its module's stream and
@@ -1146,6 +1192,18 @@ ggml_status backendGraphCompute(ggml_backend_t backend, ggml_cgraph *graph) {
     pending = true;
   }
   HIPEP_CHECK(hipStreamSynchronize(ctx->stream));
+  if (newPlan) {
+    const size_t freeMem = freeDeviceMemory();
+    const bool known = freeMem != SIZE_MAX && freeBeforeNewPlan != SIZE_MAX;
+    ctx->lastPlanBytes =
+        known && freeMem < freeBeforeNewPlan ? freeBeforeNewPlan - freeMem : 0;
+    if (verbose())
+      std::fprintf(stderr,
+                   "[ggml-hipep] new plan took %.2f GiB; %zu plans, %zu "
+                   "modules alive, %.1f GiB free\n",
+                   ctx->lastPlanBytes / 1073741824.0, ctx->plans.size(),
+                   Engine::instance().moduleCount(), freeMem / 1073741824.0);
+  }
   return GGML_STATUS_SUCCESS;
 }
 

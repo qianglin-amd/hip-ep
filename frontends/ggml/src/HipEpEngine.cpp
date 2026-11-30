@@ -198,15 +198,22 @@ Engine::Engine()
 
 size_t Engine::moduleCount() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return modules_.size();
+  size_t alive = 0;
+  for (const auto &entry : modules_)
+    alive += entry.second.expired() ? 0 : 1;
+  return alive;
 }
 
-CompiledModule *Engine::get(const std::string &mlir, std::string &error) {
+std::shared_ptr<CompiledModule> Engine::get(const std::string &mlir,
+                                            std::string &error) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string key = hashKey(mlir);
   auto found = modules_.find(key);
-  if (found != modules_.end())
-    return found->second.get();
+  if (found != modules_.end()) {
+    if (std::shared_ptr<CompiledModule> alive = found->second.lock())
+      return alive;
+    modules_.erase(found);
+  }
 
   const fs::path dir = fs::path(cacheRoot_) / key;
   const fs::path bitcode = dir / "model.bc";
@@ -291,12 +298,11 @@ CompiledModule *Engine::get(const std::string &mlir, std::string &error) {
                      std::chrono::steady_clock::now() - loadStart)
                      .count());
 
-  std::unique_ptr<CompiledModule> module(new CompiledModule());
+  std::shared_ptr<CompiledModule> module(new CompiledModule());
   module->impl_ = std::move(impl);
   module->key_ = key;
-  CompiledModule *raw = module.get();
-  modules_.emplace(key, std::move(module));
-  return raw;
+  modules_[key] = module;
+  return module;
 }
 
 } // namespace hipep_ggml

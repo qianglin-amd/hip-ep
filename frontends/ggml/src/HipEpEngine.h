@@ -59,9 +59,13 @@ public:
   static Engine &instance();
 
   // Compiles (or reuses) the module for `mlir`. Returns nullptr with `error`
-  // set on failure.
-  CompiledModule *get(const std::string &mlir, std::string &error);
+  // set on failure. A module lives while a caller holds it: its runtime state
+  // (stream, hipBLASLt handle, memory pools) is released with the last
+  // reference, and a later request loads it again from the disk cache.
+  std::shared_ptr<CompiledModule> get(const std::string &mlir,
+                                      std::string &error);
 
+  // Modules that are currently alive.
   size_t moduleCount() const;
 
 private:
@@ -70,7 +74,7 @@ private:
   std::string cacheRoot_;
   bool diskCache_ = true;
   mutable std::mutex mutex_;
-  std::unordered_map<std::string, std::unique_ptr<CompiledModule>> modules_;
+  std::unordered_map<std::string, std::weak_ptr<CompiledModule>> modules_;
 };
 
 } // namespace hipep_ggml

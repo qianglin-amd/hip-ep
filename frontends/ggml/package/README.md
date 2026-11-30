@@ -411,6 +411,7 @@ the package changes. To clear it, delete that folder.
 | `GGML_HIPEP=1` | Run GGUF models on HIP EP instead of ROCm |
 | `GGML_HIPEP_PATH=<file or dir>` | Load `ggml-hipep.dll` from there instead of `bin\` |
 | `GGML_HIPEP_GRAPHS=0` | Do not replay compiled graph segments as HIP graphs (slower decode; for comparison) |
+| `GGML_HIPEP_MAX_PLANS=<n>` | Keep at most `n` compiled graph plans in memory (default 8); older ones are also released when GPU memory runs low |
 | `GGML_HIPEP_CACHE_DIR=<dir>` | Use another cache directory |
 | `GGML_HIPEP_NO_DISK_CACHE=1` | Do not reuse cached results |
 | `GGML_HIPEP_VERBOSE=1` | Log compiles, module loads, graph segments and ops left to the CPU |
@@ -424,6 +425,7 @@ the package changes. To clear it, delete that folder.
 | `no custom kernel library loadable for arch=...` | The GPU architecture differs from the one in `VERSION.txt`; rebuild the package for it. |
 | Model runs but slowly, GPU idle | `-ngl` is too low (direct use of the `.exe`). |
 | Long pause on the first prompt (HIP EP) | First-time compilation; later runs use the cache. |
+| Long prompts are slow or run out of GPU memory (HIP EP) | Each 512-token chunk of a prompt sees a longer KV cache and loads new compiled graphs, and attention needs memory proportional to chunk size times context length. Use a smaller chunk (`-ub 256`) for very long contexts; ROCm (the default) handles long prompts faster. |
 | Some ops still on the CPU | Expected for ops the backend does not support yet; run with `GGML_HIPEP_VERBOSE=1` to list them. |
 | ONNX: session creation fails because nodes would run on the CPU | The model has ops the HIP EP does not support. Use `--allow-cpu-fallback` (runner) or `allow_cpu_fallback=True` (Python) to run those nodes on the CPU. |
 | ONNX Python: `no hipgpu device found` or registration fails | Use `onnxruntime` 1.32 or newer (64-bit Python) and update the AMD driver. |
