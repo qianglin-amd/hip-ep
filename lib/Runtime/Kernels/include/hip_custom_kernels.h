@@ -3875,6 +3875,46 @@ HIP_KERNEL_API int hip_ggml_set_rows(void *stream, void *dst, int dst_dtype,
                                      int idx_dtype, const int64_t *idx_ne,
                                      const int64_t *idx_nb);
 
+/* ggml_flash_attn_ext, read in place through ggml strides:
+ *   q    [D, T, H, S]        f32 or f16, nb[0] == element size
+ *   k, v [D, n_kv, Hkv, Sk]  f16, 16-byte aligned, nb[0] == 2, nb[1..3]
+ *                            multiples of 16
+ *   mask [n_kv, >= T, 1|H, 1|S] f16 or null
+ *   sinks [H] f32 or null: one extra logit per head in the softmax
+ *   dst  [D, H, T, S]        f32
+ * with H % Hkv == 0 and S % Sk == 0, and D in {64, 96, 128, 256}. Scores are
+ * q . k * scale, then softcap * tanh(score / softcap) when softcap != 0, plus
+ * slope * mask with the ALiBi slope of the head (1 when max_bias == 0).
+ * Computes in f32 with an online softmax; never materializes the scores. */
+typedef struct hip_ggml_flash_attn_args {
+  const void *q;
+  int64_t q_nb[4];
+  int q_dtype;
+  const void *k;
+  int64_t k_nb[4];
+  const void *v;
+  int64_t v_nb[4];
+  const void *mask; /* may be null */
+  int64_t mask_ne[4];
+  int64_t mask_nb[4];
+  const float *sinks; /* may be null */
+  void *dst;
+  int64_t dst_nb[4];
+  int64_t head_dim, n_tokens, n_heads, n_seqs;
+  int64_t n_kv, n_kv_heads, n_kv_seqs;
+  float scale, max_bias, softcap;
+} hip_ggml_flash_attn_args;
+
+/* Device workspace hip_ggml_flash_attn_ext needs for these arguments (0 when
+ * the key range is not split), or SIZE_MAX when they are not supported. */
+HIP_KERNEL_API size_t
+hip_ggml_flash_attn_workspace(const hip_ggml_flash_attn_args *args);
+
+/* Returns 0, -1 for unsupported arguments, or the HIP launch error. */
+HIP_KERNEL_API int hip_ggml_flash_attn_ext(void *stream,
+                                           const hip_ggml_flash_attn_args *args,
+                                           void *workspace);
+
 /* =========================================================================
  * Causal Depthwise 1D Conv -- single-step "decode" path
  * =========================================================================
@@ -4296,6 +4336,12 @@ HIP_KERNEL_API int hip_conv_transpose(
 // N must be a multiple of 8 and B 16-byte aligned; returns -1 otherwise.
 HIP_KERNEL_API int hip_gemv_f16_kn(void* stream, const void* a, const void* B,
                                    void* out, int64_t K, int64_t N);
+
+// fp16 out[M, N] = a[M, K] . B[N, K]^T with B row-major (K contiguous), fp32
+// accumulation, for M <= 4 (decode steps through a Linear weight). K must be a
+// multiple of 8 and a, B 16-byte aligned; returns -1 otherwise.
+HIP_KERNEL_API int hip_gemv_f16_nk(void* stream, const void* a, const void* B,
+                                   void* out, int64_t M, int64_t K, int64_t N);
 
 /* =========================================================================
  * WMMA GEMM (Small-M Matrix Multiply via Wave Matrix Multiply-Accumulate)

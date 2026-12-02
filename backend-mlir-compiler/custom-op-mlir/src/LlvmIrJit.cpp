@@ -674,6 +674,210 @@ bool installSearchGenerators(llvm::orc::LLJIT &jit) {
   return true;
 }
 
+// The on-disk object cache for `dir` (none when `dir` is empty or unusable),
+// with the target part of its keys.
+struct ObjectCacheSetup {
+  std::unique_ptr<llvm::ObjectCache> cache;
+  std::string target_key;
+};
+
+ObjectCacheSetup makeObjectCache(const std::string &dir) {
+  ObjectCacheSetup setup;
+  if (dir.empty() || llvm::sys::fs::create_directories(dir))
+    return setup;
+  auto jtmb = llvm::orc::JITTargetMachineBuilder::detectHost();
+  if (!jtmb) {
+    llvm::consumeError(jtmb.takeError());
+    return setup;
+  }
+  setup.target_key = jtmb->getTargetTriple().str() + "|" + jtmb->getCPU() +
+                     "|" + jtmb->getFeatures().getString() +
+                     "|" LLVM_VERSION_STRING;
+  setup.cache = std::make_unique<DiskObjectCache>(dir);
+  return setup;
+}
+
+// Resolves symbols that a model module imports from the process-wide runtime
+// JIT (see sharedRuntimeJit).
+class SharedRuntimeGenerator : public llvm::orc::DefinitionGenerator {
+public:
+  explicit SharedRuntimeGenerator(llvm::orc::LLJIT &runtime)
+      : runtime_(runtime) {}
+
+  llvm::Error
+  tryToGenerate(llvm::orc::LookupState &, llvm::orc::LookupKind,
+                llvm::orc::JITDylib &jd, llvm::orc::JITDylibLookupFlags,
+                const llvm::orc::SymbolLookupSet &symbols) override {
+    llvm::orc::ExecutionSession &es = runtime_.getExecutionSession();
+    llvm::orc::SymbolMap found;
+    for (const auto &entry : symbols) {
+      auto sym =
+          es.lookup({&runtime_.getMainJITDylib()}, es.intern(*entry.first));
+      if (!sym) {
+        llvm::consumeError(sym.takeError());
+        continue;
+      }
+      found[entry.first] = llvm::orc::ExecutorSymbolDef(
+          sym->getAddress(),
+          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Absolute);
+    }
+    if (found.empty())
+      return llvm::Error::success();
+    return jd.define(llvm::orc::absoluteSymbols(std::move(found)));
+  }
+
+private:
+  llvm::orc::LLJIT &runtime_;
+};
+
+// An LLJIT with the shims and library search generators every module needs.
+// `runtime`, when given, resolves the embedded runtime's symbols ahead of the
+// libraries.
+llvm::Expected<std::unique_ptr<llvm::orc::LLJIT>>
+makeJit(llvm::ObjectCache *object_cache, llvm::orc::LLJIT *runtime) {
+  auto jit_or_err = makeLLJITBuilder(object_cache).create();
+  if (!jit_or_err)
+    return jit_or_err.takeError();
+  auto jit = std::move(*jit_or_err);
+  if (auto err = installPlatformSymbolShims(*jit))
+    return std::move(err);
+  installAtexitShims(*jit);
+  if (auto err = installRuntimeNativeShims(*jit))
+    return std::move(err);
+  if (runtime)
+    jit->getMainJITDylib().addGenerator(
+        std::make_unique<SharedRuntimeGenerator>(*runtime));
+  if (!installSearchGenerators(*jit))
+    return llvm::make_error<llvm::StringError>(
+        "library search generators failed", llvm::inconvertibleErrorCode());
+  return std::move(jit);
+}
+
+// Parses a .bc blob and stamps the JIT's host triple/datalayout onto it. The
+// per-model module is emitted with both stripped (see LLVMBackend::
+// emitLlvmIr); without the stamp IRCompileLayer rejects the module.
+std::unique_ptr<llvm::Module> parseAndStamp(llvm::LLVMContext &ctx,
+                                            llvm::orc::LLJIT &jit,
+                                            const ObjectCacheSetup &cache,
+                                            llvm::StringRef bytes,
+                                            const std::string &name) {
+  auto buf = llvm::MemoryBuffer::getMemBufferCopy(bytes, name);
+  auto mod_or_err = llvm::parseBitcodeFile(buf->getMemBufferRef(), ctx);
+  if (!mod_or_err) {
+    LOG(ERROR) << "LlvmIrJit::create: parse " << name
+               << " failed: " << llvm::toString(mod_or_err.takeError());
+    return nullptr;
+  }
+  auto mod = std::move(*mod_or_err);
+  mod->setSourceFileName(name);
+  mod->setDataLayout(jit.getDataLayout());
+  mod->setTargetTriple(jit.getTargetTriple());
+  if (cache.cache) {
+    const std::string keyed = cache.target_key + "|" + bytes.str();
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx",
+                  static_cast<unsigned long long>(
+                      llvm::xxh3_64bits(llvm::ArrayRef<uint8_t>(
+                          reinterpret_cast<const uint8_t *>(keyed.data()),
+                          keyed.size()))));
+    mod->setModuleIdentifier(std::string("objcache:") + hex);
+  }
+  return mod;
+}
+
+// Parses runtime.bc and the plugin-contributed runtime bitcode
+// (addRuntimeBitcode) into `ctx`, in the order they must be added: runtime
+// first so the model's hipdnn_ep_* references resolve, then the plugins, whose
+// wrap_* definitions the native linkRuntime merge would otherwise provide.
+// Vendors must prefix their symbols: two modules defining the same name in one
+// JITDylib is a duplicate-definition error, so the native path's
+// OverrideFromSrc shadowing is not available under JIT.
+bool parseRuntimeModules(llvm::LLVMContext &ctx, llvm::orc::LLJIT &jit,
+                         const ObjectCacheSetup &cache,
+                         std::vector<std::unique_ptr<llvm::Module>> &out) {
+  if (runtime_bc_data_size == 0) {
+    LOG(ERROR) << "LlvmIrJit::create: embedded runtime.bc is empty -- EP DLL "
+                  "built without Clang; per-model hipdnn_ep_runtime_* symbols "
+                  "have nowhere to resolve. Rebuild with Clang.";
+    return false;
+  }
+  auto runtime_module = parseAndStamp(
+      ctx, jit, cache,
+      llvm::StringRef(reinterpret_cast<const char *>(runtime_bc_data),
+                      runtime_bc_data_size),
+      "runtime.bc");
+  if (!runtime_module)
+    return false;
+  out.push_back(std::move(runtime_module));
+  unsigned idx = 0;
+  for (const auto &buf : ::hip::compiler::pluginBitcodeBuffers()) {
+    auto plugin_module = parseAndStamp(
+        ctx, jit, cache,
+        llvm::StringRef(static_cast<const char *>(buf.data), buf.sizeBytes),
+        "plugin." + std::to_string(idx++) + ".bc");
+    if (!plugin_module)
+      return false;
+    out.push_back(std::move(plugin_module));
+  }
+  return true;
+}
+
+// Runs @llvm.global_ctors (ORC doesn't do this automatically); skipping it
+// leaves static caches zero-filled. The atexit shims capture the dtor
+// registrations into `atexit_dtors`.
+llvm::Error initializeJit(llvm::orc::LLJIT &jit,
+                          std::vector<AtexitEntry> &atexit_dtors) {
+  auto *prev_atexit_list = tls_current_atexit_list;
+  tls_current_atexit_list = &atexit_dtors;
+  auto err = jit.initialize(jit.getMainJITDylib());
+  tls_current_atexit_list = prev_atexit_list;
+  return err;
+}
+
+// The process-wide JIT holding the embedded runtime for share_runtime modules,
+// created on first use. It is never destroyed: its code serves every such
+// module until the process exits, and its static destructors must not run
+// after the HIP runtime has been torn down.
+llvm::orc::LLJIT *sharedRuntimeJit(const std::string &object_cache_dir) {
+  static std::mutex mutex;
+  static llvm::orc::LLJIT *runtime = nullptr;
+  static bool attempted = false;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (attempted)
+    return runtime;
+  attempted = true;
+
+  auto *cache = new ObjectCacheSetup(makeObjectCache(object_cache_dir));
+  auto jit_or_err = makeJit(cache->cache.get(), nullptr);
+  if (!jit_or_err) {
+    LOG(ERROR) << "LlvmIrJit: shared runtime JIT failed: "
+               << llvm::toString(jit_or_err.takeError());
+    return nullptr;
+  }
+  auto jit = std::move(*jit_or_err);
+  auto context = std::make_unique<llvm::LLVMContext>();
+  std::vector<std::unique_ptr<llvm::Module>> modules;
+  if (!parseRuntimeModules(*context, *jit, *cache, modules))
+    return nullptr;
+  auto tsc = llvm::orc::ThreadSafeContext(std::move(context));
+  for (auto &module : modules) {
+    if (auto err = jit->addIRModule(
+            llvm::orc::ThreadSafeModule(std::move(module), tsc))) {
+      LOG(ERROR) << "LlvmIrJit: shared runtime addIRModule failed: "
+                 << llvm::toString(std::move(err));
+      return nullptr;
+    }
+  }
+  static std::vector<AtexitEntry> atexit_dtors;
+  if (auto err = initializeJit(*jit, atexit_dtors)) {
+    LOG(ERROR) << "LlvmIrJit: shared runtime initialize failed: "
+               << llvm::toString(std::move(err));
+    return nullptr;
+  }
+  runtime = jit.release();
+  return runtime;
+}
+
 } // namespace
 
 // PImpl keeps the LLVM ORC headers out of LlvmIrJit.h.
@@ -712,145 +916,51 @@ LlvmIrJit::~LlvmIrJit() {
 std::unique_ptr<LlvmIrJit>
 LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
                   const std::string &module_name,
-                  const std::string &object_cache_dir) {
+                  const std::string &object_cache_dir, bool share_runtime) {
   ensureLLVMNativeTargetInitialized();
 
-  std::unique_ptr<llvm::ObjectCache> object_cache;
-  std::string target_key;
-  if (!object_cache_dir.empty() &&
-      !llvm::sys::fs::create_directories(object_cache_dir)) {
-    auto jtmb = llvm::orc::JITTargetMachineBuilder::detectHost();
-    if (jtmb) {
-      target_key = jtmb->getTargetTriple().str() + "|" + jtmb->getCPU() + "|" +
-                   jtmb->getFeatures().getString() + "|" LLVM_VERSION_STRING;
-      object_cache = std::make_unique<DiskObjectCache>(object_cache_dir);
-    } else {
-      llvm::consumeError(jtmb.takeError());
-    }
+  llvm::orc::LLJIT *shared_runtime = nullptr;
+  if (share_runtime) {
+    shared_runtime = sharedRuntimeJit(object_cache_dir);
+    if (!shared_runtime)
+      return nullptr;
   }
+
+  ObjectCacheSetup cache = makeObjectCache(object_cache_dir);
 
   // LLJIT auto-selects the object linking layer by triple
   // (LLJITBuilderState::prepareForConstruction): RuntimeDyld on Windows
   // (x86_64 COFF), JITLink on Linux (x86_64 ELF). Both are linked in (see this
   // dir's CMakeLists) for that reason. makeLLJITBuilder keeps that choice but
   // fixes the Windows memory layout; see the comment there.
-  auto jit_or_err = makeLLJITBuilder(object_cache.get()).create();
+  auto jit_or_err = makeJit(cache.cache.get(), shared_runtime);
   if (!jit_or_err) {
-    LOG(ERROR) << "LlvmIrJit::create: LLJITBuilder failed: "
+    LOG(ERROR) << "LlvmIrJit::create: JIT setup failed: "
                << llvm::toString(jit_or_err.takeError());
     return nullptr;
   }
   auto jit = std::move(*jit_or_err);
 
-  if (auto err = installPlatformSymbolShims(*jit)) {
-    LOG(ERROR) << "LlvmIrJit::create: platform symbol shims failed: "
-               << llvm::toString(std::move(err));
-    return nullptr;
-  }
-  installAtexitShims(*jit);
-
-  if (auto err = installRuntimeNativeShims(*jit)) {
-    LOG(ERROR) << "LlvmIrJit::create: runtime native shims failed: "
-               << llvm::toString(std::move(err));
-    return nullptr;
-  }
-
-  if (!installSearchGenerators(*jit))
-    return nullptr;
-
   // runtime.bc and the per-model bitcode share one LLVMContext so cross-module
   // type identity holds (LLVM interns types per-context).
-  if (runtime_bc_data_size == 0) {
-    LOG(ERROR) << "LlvmIrJit::create: embedded runtime.bc is empty -- EP DLL "
-                  "built without Clang; per-model hipdnn_ep_runtime_* symbols "
-                  "have nowhere to resolve. Rebuild with Clang.";
-    return nullptr;
-  }
-
   auto context = std::make_unique<llvm::LLVMContext>();
-  llvm::LLVMContext &ctx = *context;
-
-  // Parse a .bc blob and stamp the JIT's host triple/datalayout onto it. The
-  // per-model module is emitted with both stripped (see LLVMBackend::
-  // emitLlvmIr); without the stamp IRCompileLayer rejects the module.
-  auto parseAndStamp =
-      [&](llvm::StringRef bytes,
-          const std::string &name) -> std::unique_ptr<llvm::Module> {
-    auto buf = llvm::MemoryBuffer::getMemBufferCopy(bytes, name);
-    auto mod_or_err = llvm::parseBitcodeFile(buf->getMemBufferRef(), ctx);
-    if (!mod_or_err) {
-      LOG(ERROR) << "LlvmIrJit::create: parse " << name
-                 << " failed: " << llvm::toString(mod_or_err.takeError());
-      return nullptr;
-    }
-    auto mod = std::move(*mod_or_err);
-    mod->setSourceFileName(name);
-    mod->setDataLayout(jit->getDataLayout());
-    mod->setTargetTriple(jit->getTargetTriple());
-    if (object_cache) {
-      const std::string keyed = target_key + "|" + bytes.str();
-      char hex[17];
-      std::snprintf(hex, sizeof(hex), "%016llx",
-                    static_cast<unsigned long long>(
-                        llvm::xxh3_64bits(llvm::ArrayRef<uint8_t>(
-                            reinterpret_cast<const uint8_t *>(keyed.data()),
-                            keyed.size()))));
-      mod->setModuleIdentifier(std::string("objcache:") + hex);
-    }
-    return mod;
-  };
-
   auto module = parseAndStamp(
+      *context, *jit, cache,
       llvm::StringRef(reinterpret_cast<const char *>(bitcode.data()),
                       bitcode.size()),
       module_name);
   if (!module)
     return nullptr;
-
-  auto runtime_module = parseAndStamp(
-      llvm::StringRef(reinterpret_cast<const char *>(runtime_bc_data),
-                      runtime_bc_data_size),
-      "runtime.bc");
-  if (!runtime_module)
+  std::vector<std::unique_ptr<llvm::Module>> runtime_modules;
+  if (!shared_runtime &&
+      !parseRuntimeModules(*context, *jit, cache, runtime_modules))
     return nullptr;
-
-  // Plugin-contributed runtime bitcode (addRuntimeBitcode): parse each into the
-  // same shared context so it can be added as a sibling module alongside
-  // runtime.bc below. This is what makes a plugin's wrap_* definitions resolve
-  // for the JIT'd model on the default (LLVM_IR/JIT) path -- the native
-  // linkRuntime merge, which links plugin bitcode too, does not run here.
-  // Empty when no plugin contributed bitcode.
-  std::vector<std::unique_ptr<llvm::Module>> plugin_modules;
-  {
-    unsigned idx = 0;
-    for (const auto &buf : ::hip::compiler::pluginBitcodeBuffers()) {
-      auto plugin_module = parseAndStamp(
-          llvm::StringRef(static_cast<const char *>(buf.data), buf.sizeBytes),
-          "plugin." + std::to_string(idx++) + ".bc");
-      if (!plugin_module)
-        return nullptr;
-      plugin_modules.push_back(std::move(plugin_module));
-    }
-  }
 
   auto tsc = llvm::orc::ThreadSafeContext(std::move(context));
-
-  // Add runtime first so the per-model module's external hipdnn_ep_* refs
-  // resolve in the JITDylib.
-  if (auto err = jit->addIRModule(
-          llvm::orc::ThreadSafeModule(std::move(runtime_module), tsc))) {
-    LOG(ERROR) << "LlvmIrJit::create: addIRModule(runtime) failed: "
-               << llvm::toString(std::move(err));
-    return nullptr;
-  }
-  // Then plugin bitcode, so plugin-defined wrap_* symbols are visible to the
-  // per-model module too. Vendors must prefix their symbols: two modules
-  // defining the same name in one JITDylib is a duplicate-definition error, so
-  // the native path's OverrideFromSrc shadowing is not available under JIT.
-  for (auto &plugin_module : plugin_modules) {
+  for (auto &runtime_module : runtime_modules) {
     if (auto err = jit->addIRModule(
-            llvm::orc::ThreadSafeModule(std::move(plugin_module), tsc))) {
-      LOG(ERROR) << "LlvmIrJit::create: addIRModule(plugin bitcode) failed: "
+            llvm::orc::ThreadSafeModule(std::move(runtime_module), tsc))) {
+      LOG(ERROR) << "LlvmIrJit::create: addIRModule(runtime) failed: "
                  << llvm::toString(std::move(err));
       return nullptr;
     }
@@ -863,21 +973,13 @@ LlvmIrJit::create(const std::vector<uint8_t> &bitcode,
   }
 
   std::unique_ptr<LlvmIrJit> result(new LlvmIrJit());
-
-  // Run @llvm.global_ctors (ORC doesn't do this automatically); skipping it
-  // leaves static caches zero-filled. Scope the TLS pointer so the atexit
-  // shims capture this JIT's dtor registrations into Impl::atexit_dtors.
-  auto *prev_atexit_list = tls_current_atexit_list;
-  tls_current_atexit_list = &result->impl_->atexit_dtors;
-  auto init_err = jit->initialize(jit->getMainJITDylib());
-  tls_current_atexit_list = prev_atexit_list;
-  if (init_err) {
+  if (auto init_err = initializeJit(*jit, result->impl_->atexit_dtors)) {
     LOG(ERROR) << "LlvmIrJit::create: initialize (global_ctors) failed: "
                << llvm::toString(std::move(init_err));
     return nullptr;
   }
 
-  result->impl_->object_cache = std::move(object_cache);
+  result->impl_->object_cache = std::move(cache.cache);
   result->impl_->jit = std::move(jit);
   result->impl_->initialized = true;
   return result;

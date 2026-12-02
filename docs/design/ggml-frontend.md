@@ -33,7 +33,7 @@ ggml-hipep  (frontends/ggml)                 ONNX Runtime plugin EP
 | Backend | `frontends/ggml/src/ggml-hipep.cpp` | ggml backend registration, device, device-memory buffer type, `supports_op`, `graph_compute` |
 | Importer | `frontends/ggml/src/GgmlImporter.{h,cpp}` | Converts a run of ggml nodes into an ONNX-dialect `main_graph` plus the tensor bindings |
 | Engine | `frontends/ggml/src/HipEpEngine.{h,cpp}` | Compiles MLIR text with `CompilerDriver`, caches the bitcode in memory and on disk, JIT-loads it with `LlvmIrJit`, runs it with device pointers |
-| Side-effect kernels | `lib/Runtime/Kernels/hip/ggml_kernels.hip` | `hip_ggml_set_rows` and `hip_ggml_cpy` for in-place writes into persistent tensors |
+| Native kernels | `lib/Runtime/Kernels/hip/ggml_kernels.hip` | `hip_ggml_set_rows` and `hip_ggml_cpy` for in-place writes into persistent tensors; `hip_ggml_flash_attn_ext`, the fused attention |
 | llama.cpp routing patch | `frontends/ggml/patches/` | ggml registry change that sends the GPU of a llama.cpp ROCm build to HIP EP when `GGML_HIPEP=1` |
 
 The backend is an out-of-tree ggml backend DLL. A stock llama.cpp build loads
@@ -89,7 +89,8 @@ callback.
 - A **functional segment** is a maximal run of functional and view nodes. It
   becomes one `main_graph`.
 - A **side-effect node** is executed natively between segments with a
-  `hip_ggml_*` kernel.
+  `hip_ggml_*` kernel. So is `FLASH_ATTN_EXT` in the forms the native
+  attention kernel covers (see [Attention](#attention)).
 
 Nodes without `GGML_TENSOR_FLAG_COMPUTE` are skipped. `ggml_build_forward_select`
 keeps the unselected input paths (llama.cpp's token, embedding and mixed
@@ -180,14 +181,30 @@ ggml dimensions `ne[0..3]` map to the ONNX shape `[ne3, ne2, ne1, ne0]`.
 | `MUL_MAT`, batched (attention) | Grouped-query broadcast folded into M, then f32 `MatMul` with a transposed `B` |
 | `GET_ROWS` | `Gather` on axis 0 (or `GatherBlockQuantized` for symmetric quantized layouts), then `Cast` to f32 |
 | `RMS_NORM` (+ `MUL` by weight) | `SimplifiedLayerNormalization` |
+| `ADD` of the residual, then `RMS_NORM` + `MUL` | `com.microsoft.SkipSimplifiedLayerNormalization`, the weight rounded to f16 so that the compiler also folds the skip input's and the output's casts into the kernel |
 | `ROPE` (normal, NeoX) | `com.microsoft.RotaryEmbedding` on `[1, T, H*D]`; cos/sin tables built on the host from the ggml YaRN parameters and frequency factors |
 | `SOFT_MAX` (mask, scale, ALiBi, sinks) | `Mul`, `Add` of the sliced mask (times the per-head ALiBi slope), `Softmax`; sinks join the softmax as one extra logit per head |
-| `FLASH_ATTN_EXT` (mask, scale, softcap, ALiBi, sinks) | f32 `softmax(scale * Q K^T + mask) V` with the grouped-query heads folded into M; softcap as `Mul`, `Tanh`, `Mul` |
+| `FLASH_ATTN_EXT` (mask, scale, softcap, ALiBi, sinks), f16 K/V, head size 64, 96, 128 or 256 | Native `hip_ggml_flash_attn_ext` between segments (see [Attention](#attention)) |
+| `FLASH_ATTN_EXT`, other forms | f32 `softmax(scale * Q K^T + mask) V` with the grouped-query heads folded into M; softcap as `Mul`, `Tanh`, `Mul` |
 | `GLU` (SwiGLU), `UNARY` (SiLU) | `Sigmoid`, `Mul` |
 | `ADD`, `SUB`, `MUL`, `DIV`, `SCALE` | Element-wise ops with NumPy broadcasting |
 | `CPY`, `DUP`, `CONT` | `Cast` and `Reshape` |
 | `VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE` | Strided-view lowering above |
 | `SET_ROWS`, in-place `CPY` | Native `hip_ggml_set_rows` / `hip_ggml_cpy` between segments |
+
+### Attention
+
+`FLASH_ATTN_EXT` with f16 K/V and a head size of 64, 96, 128 or 256 runs
+natively, as `hip_ggml_flash_attn_ext` between segments; it reads Q, K, V and
+the mask in place through their ggml strides, applies the mask, scale,
+softcap, ALiBi slopes and sinks as ggml does, and computes in f32 with an
+online softmax, so the scores never reach memory. A block takes the query
+rows (token, query head) of one KV head and streams the keys in tiles staged
+in LDS with 16-byte loads, so every K/V tile serves all the query heads that
+share it. Up to 8 rows per KV head (decode) run a key-parallel form whose key
+range is split across blocks and merged by a second kernel; more rows
+(prefill) run a row-tiled form. Other forms are lowered to ONNX ops (see the
+table above); `GGML_HIPEP_FUSED_ATTN=0` lowers every form.
 
 ### Quantized weights
 
@@ -223,9 +240,16 @@ build. A miss compiles with `CompilerDriver` into
 `%LOCALAPPDATA%\hip-ep\ggml-cache\<hash>` (or `$XDG_CACHE_HOME`), which also
 holds the externalized constants. The bitcode is then JIT-loaded with
 `LlvmIrJit`, which keeps each module's machine code in
-`ggml-cache\objects`. The runtime bitcode embedded in every module is
-identical, so it is code-generated once and later loads only link the cached
-objects. A plan cache keyed by the graph's structure skips importing when
+`ggml-cache\objects`. The modules share one runtime: `LlvmIrJit` loads the
+embedded runtime bitcode once per process into its own JIT
+(`share_runtime`), and each module only links its own code and resolves the
+runtime's symbols from there, so creating a module takes milliseconds and
+the modules share the runtime's process-wide caches (GEMM algorithms, kernel
+autotuning). The runtime states are initialized with the provider option
+`matmul_autotune_mode=online`: GGUF shapes are mostly missing from the
+offline `MatMulNBits` launch-configuration table, whose nearest entries
+decode up to 15% slower than tuning each shape on the device when it is first
+seen (`HIPDNN_MATMUL_AUTOTUNE_MODE` overrides). A plan cache keyed by the graph's structure skips importing when
 llama.cpp submits a graph with the same topology and shapes. Plans and RoPE
 tables refer to tensors by address, so freeing any backend buffer drops them.
 
@@ -307,6 +331,7 @@ then disables that fusion and keeps regular flash attention.
 | `GGML_HIPEP_PATH` | With the routing patch, `ggml-hipep` or the directory that contains it |
 | `GGML_HIPEP_GRAPHS=0` | Run every segment eagerly instead of replaying HIP graphs |
 | `GGML_HIPEP_MAX_PLANS=<n>` | Keep at most `n` graph plans (default 8); see [Compile cache](#compile-cache) |
+| `GGML_HIPEP_FUSED_ATTN=0` | Lower `FLASH_ATTN_EXT` to ONNX ops instead of the native kernel |
 | `GGML_HIPEP_VERBOSE=1` | Log compiles, module load times, segments, unsupported ops and the eager and graph duration of each captured segment; check for device faults after each module load |
 | `GGML_HIPEP_DUMP=1` | Print each segment's MLIR |
 | `GGML_HIPEP_DUMP_GRAPH=1` | Print every node of each new graph with its kind and flags |
@@ -355,31 +380,36 @@ the requantized 8-bit layouts cannot match the CPU bit for bit.
 | 1 | F16/F32/BF16 weights, Llama-family dense graphs without flash attention, static shapes with compile caching | Done |
 | 2 | `Q8_0` and `Q4_0` weights repacked in place into the `MatMulNBits` layout (same byte size) when uploaded; quantized `GET_ROWS` through `GatherBlockQuantized` | Done |
 | 3 | Mixed-bit GGUF: every ggml quantization with a dequantizer, through `get_alloc_size` repacking; `FLASH_ATTN_EXT` and `SOFT_MAX` with ALiBi, softcap and sinks; persistent JIT object cache | Done |
-| 4 | Symbolic `n_tokens` / `n_kv` dimensions so decode does not recompile as the cache grows; a fused flash-attention kernel instead of the decomposed f32 lowering; quantized KV caches | Planned |
+| 4 | Symbolic `n_tokens` / `n_kv` dimensions so decode does not recompile as the cache grows; quantized KV caches | Planned |
 | 5 | Performance: segments replayed as HIP graphs on the backend stream; routing from a llama.cpp ROCm build | Done |
-| 6 | Performance: one shared JIT runtime instead of one per module, fewer segments by sinking KV writes, KV writes inside the compiled graph, f32-activation weight matmuls without the cast round trip, deterministic GEMM algorithm selection | Planned |
+| 6 | Performance: one shared JIT runtime; a native fused attention kernel; residual add fused into the norm; online `MatMulNBits` tuning; an fp16 GEMV for decode steps of f16 weights | Done |
+| 7 | Performance: matrix-core (WMMA) prefill attention, fewer segments by sinking KV writes, KV writes inside the compiled graph, a 6-bit layout for `Q6_K` | Planned |
 
 ## Limits
 
 - Shapes are static per compiled module. llama.cpp pads the KV length to 256,
   so decode recompiles only when the padded length grows. Each ubatch of a
-  prompt sees a longer KV cache, so a long prompt builds, compiles or loads a
-  new plan of about five modules per ubatch, which dominates its prefill time.
-- Attention is decomposed and materializes the f32 scores of a ubatch against
-  the whole KV cache for every head. With 512-token ubatches a plan at a KV
-  length of 16k takes about 13 GiB; lower `-ub` for long contexts on devices
-  with less memory.
-- Every compiled module links its own copy of the runtime. With the object
-  cache warm that costs about a quarter of a second per module on first use.
-- `MatMulNBits` shapes missing from the offline autotune table are tuned on
-  the device the first time a process sees them; the tuning is not persisted.
+  prompt sees a longer KV cache, so a long prompt builds a new plan of about
+  five modules per ubatch.
+- The native attention kernel computes on the vector ALUs, not the matrix
+  cores, so long prompts, where attention dominates, prefill at about 40% of
+  the llama.cpp ROCm backend's rate.
+- The decomposed attention of the forms the native kernel does not cover
+  materializes the f32 scores of a ubatch against the whole KV cache for every
+  head. With 512-token ubatches that is about 13 GiB at a KV length of 16k;
+  lower `-ub` for long contexts with those forms.
+- `MatMulNBits` shapes are tuned on the device the first time a process sees
+  them; the tuning is not persisted.
+- `Q6_K` weights are requantized to 8 bits, so a model that holds them (the
+  `Q4_K_M` output matrix, `Q6_K` files) streams more bytes per decode step
+  than the llama.cpp ROCm backend does.
 - Quantized KV caches (`-ctk` / `-ctv` other than f16, bf16 or f32) and
   `FLASH_ATTN_EXT` over K/V rows or with an indexed bias run on the CPU
   backend.
-- hipBLASLt GEMM algorithms are chosen by timing a few runs of each candidate
-  on cache-hot data, so f16 and f32 GEMMs can pick a different algorithm in
-  each process. Decode of f16 weights can differ in speed by about 2x between
-  processes, and greedy output can differ when two tokens are nearly tied.
+- hipBLASLt GEMM algorithms (f16/f32 weight matmuls of more than 4 rows) are
+  chosen by timing a few runs of each candidate, so prefill can pick a
+  different algorithm in each process, and greedy output can differ when two
+  tokens are nearly tied.
 - Unsupported ops report `false` from `supports_op` and run on the CPU backend
   through `ggml_backend_sched`. Unsupported quantized weights stay in their
   ggml layout and are copied to the CPU for those ops.

@@ -10,6 +10,7 @@
 #include "hip/Compiler/CompilerDriver.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/artifact_abi.h"
+#include "hip/init_config_abi.h"
 
 #include <chrono>
 #include <cstdio>
@@ -59,6 +60,7 @@ using ComputeFn = int (*)(void *, SpanT *);
 using SetAllocFn = void (*)(void *, const OutputAllocatorT *);
 using CleanupFn = int (*)(void *);
 using BeginFn = void (*)(void *);
+using FlushFn = void (*)(void *);
 
 // The compiler and the embedded runtime live in this module, so its size and
 // timestamp identify the toolchain that produced a cached artifact.
@@ -122,6 +124,24 @@ std::string defaultCacheRoot() {
   return (fs::temp_directory_path() / "hip-ep-ggml-cache").string();
 }
 
+// Provider options of every module's runtime state. The MatMulNBits shapes of
+// GGUF models are mostly missing from the offline launch-configuration table,
+// and the nearest entries, tuned for other models, decode up to 15% slower
+// than tuning the shape on the device. HIPDNN_MATMUL_AUTOTUNE_MODE overrides.
+const std::pair<const char *, const char *> kProviderOptions[] = {
+    {"matmul_autotune_mode", "online"},
+};
+
+const hipdnn_ep_init_config *initConfig() {
+  static const hipdnn_ep_init_config config{
+      nullptr, [](void *) -> size_t { return std::size(kProviderOptions); },
+      [](void *, size_t i, const char **key, const char **value) {
+        *key = kProviderOptions[i].first;
+        *value = kProviderOptions[i].second;
+      }};
+  return &config;
+}
+
 bool readFile(const fs::path &path, std::vector<uint8_t> &bytes) {
   std::ifstream in(path, std::ios::binary);
   if (!in)
@@ -141,6 +161,7 @@ struct CompiledModule::Impl {
   SetAllocFn setAlloc = nullptr;
   CleanupFn cleanup = nullptr;
   BeginFn begin = nullptr;
+  FlushFn flushProfile = nullptr;
   void *stream = nullptr;
 };
 
@@ -175,6 +196,9 @@ bool CompiledModule::run(const std::vector<DeviceTensor> &inputs,
     impl_->begin(impl_->state);
   const int rc = impl_->compute(impl_->state, &span);
   impl_->setAlloc(impl_->state, nullptr);
+  // Prints the per-op table of HIPDNN_EP_PERF; a no-op otherwise.
+  if (impl_->flushProfile)
+    impl_->flushProfile(impl_->state);
   if (rc != 0) {
     error = "inference_compute failed with code " + std::to_string(rc) +
             " (module " + key_ + ")";
@@ -261,7 +285,8 @@ std::shared_ptr<CompiledModule> Engine::get(const std::string &mlir,
   const auto loadStart = std::chrono::steady_clock::now();
   impl->jit = mlir_compilation::customop::LlvmIrJit::create(
       bytes, "ggml_" + key,
-      diskCache_ ? (fs::path(cacheRoot_) / "objects").string() : "");
+      diskCache_ ? (fs::path(cacheRoot_) / "objects").string() : "",
+      /*share_runtime=*/true);
   if (!impl->jit) {
     error = "LlvmIrJit failed to load " + bitcode.string();
     return nullptr;
@@ -280,8 +305,10 @@ std::shared_ptr<CompiledModule> Engine::get(const std::string &mlir,
     error = "compiled module " + key + " is missing an inference entry point";
     return nullptr;
   }
+  impl->flushProfile = reinterpret_cast<FlushFn>(
+      impl->jit->lookup_raw(hipdnn::abi::kRuntimeFlushOpProfile));
   morphizen::FileSystem *fsBase = impl->fs.get();
-  const int rc = init(&impl->state, fsBase, nullptr);
+  const int rc = init(&impl->state, fsBase, initConfig());
   if (rc != 0) {
     error = "inference_init failed with code " + std::to_string(rc) +
             " (module " + key + ")";

@@ -17,7 +17,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | ConvTranspose | Custom HIP kernel |
 | MatMul | hipBLASLt |
 | Einsum | Static binary contraction decomposed to Transpose + MatMul (hipBLASLt). An equation with no contracted index, such as `bc,d->bcd`, is a reshape plus `hip.mul` when the element type is f16 or f32 and the rank is at most 4 |
-| Gemm | hipBLASLt |
+| Gemm | hipBLASLt; fp16 with at most 4 rows, `transB = 1` and no `C` runs on a custom GEMV kernel |
 | Transpose | Custom HIP kernel |
 | Mul | Custom HIP kernel |
 | Add | Custom HIP kernel |

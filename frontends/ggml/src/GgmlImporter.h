@@ -21,7 +21,8 @@ enum class NodeKind {
   Skip,       // not selected for computation (no GGML_TENSOR_FLAG_COMPUTE)
   View,       // VIEW / RESHAPE / PERMUTE / TRANSPOSE / NONE: no computation
   Functional, // lowered into a compiled segment
-  SideEffect, // partial in-place write into a persistent tensor (native)
+  SideEffect, // run natively between segments: a partial in-place write into
+              // a persistent tensor, or a fused FLASH_ATTN_EXT
 };
 
 NodeKind classifyNode(const ggml_tensor *node);

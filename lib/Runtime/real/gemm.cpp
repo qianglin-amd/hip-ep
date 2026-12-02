@@ -7,6 +7,7 @@
 #include "../op_profile.h"
 #include "../op_state.h"
 #include "error_check_macros.h"
+#include "hip_custom_kernels.h"
 #include "runtime_types.h"
 
 #include <hipblaslt/hipblaslt-ext.hpp>
@@ -681,6 +682,19 @@ int wrap_gemm(RuntimeState *state, int op_state_slot, const void *A,
   if (!handle || !stream) {
     fprintf(stderr, "wrap_gemm: null handle or stream\n");
     return -1;
+  }
+
+  // A few rows through an fp16 Linear weight (a decode step) is a GEMV.
+  // hipBLASLt's candidates for it run at a fraction of the memory bandwidth,
+  // and timing them picks a different one in each process, so it runs on
+  // hip_gemv_f16_nk instead.
+  if (typeCode == kTypeFloat16 && M >= 1 && M <= 4 && !transA && transB && !C &&
+      alpha == 1.0f && K % 8 == 0 &&
+      (reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) % 16 ==
+          0) {
+    RUNTIME_DEBUG_LOG("[REAL] wrap_gemm: GEMV M=%lld N=%lld K=%lld\n",
+                      (long long)M, (long long)N, (long long)K);
+    return hip_gemv_f16_nk(stream, A, B, output, M, K, N) == 0 ? 0 : -1;
   }
 
   GemmState *gs = GemmState::get_op_state(state, op_state_slot);

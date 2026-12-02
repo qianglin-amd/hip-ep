@@ -38,9 +38,15 @@ public:
   // keyed by its bitcode, the host target and the LLVM version, so later
   // loads link the cached object instead of running codegen again.
   // Returns nullptr on parse / JIT-init failure (errors logged via glog).
+  // With `share_runtime`, the embedded runtime (and plugin bitcode) is loaded
+  // once per process into a JIT that every such module resolves its runtime
+  // symbols from, instead of being linked into each module. That makes
+  // creating a module much cheaper, and the modules share the runtime's
+  // process-wide caches (GEMM algorithms, kernel autotuning). The shared
+  // runtime is never unloaded.
   static std::unique_ptr<LlvmIrJit>
   create(const std::vector<uint8_t> &bitcode, const std::string &module_name,
-         const std::string &object_cache_dir = {});
+         const std::string &object_cache_dir = {}, bool share_runtime = false);
 
   // Returns nullptr when the symbol is absent (callers use this to probe
   // optional hooks like `hipdnn_ep_runtime_begin_compute`).

@@ -711,7 +711,11 @@ void matmul_nbits_gemv_kernel_i8(
 #define GEMV4_KEEP_OLD_A_TM8(TN, TM)                                           \
   ((TM) == 8 && (TN) == 2 && HIPDNN_VGPRS_PER_SIMD >= 1536)
 
-template <int BLOCK_SIZE, int TILE_N, bool COL_MAJOR = false, int TILE_M = 1>
+// ZP_FP16 selects FP16 zero points (the col-major callers' format) instead of
+// uint8 ones; it is separate from COL_MAJOR so that an M == 1 call with FP16
+// zero points can use the row-major A indexing (see launchGemvConfig).
+template <int BLOCK_SIZE, int TILE_N, bool COL_MAJOR = false, int TILE_M = 1,
+          bool ZP_FP16 = COL_MAJOR>
 __global__ __launch_bounds__(BLOCK_SIZE)
 __attribute__((amdgpu_waves_per_eu(GEMV4_WAVES_MIN(TILE_N, TILE_M),
                                    GEMV4_WAVES_MAX(TILE_N, TILE_M))))
@@ -756,7 +760,7 @@ void matmul_nbits_gemv_kernel(
     }
 
     [[maybe_unused]] const __half* zp_fp16 =
-        COL_MAJOR ? reinterpret_cast<const __half*>(zp) : nullptr;
+        ZP_FP16 ? reinterpret_cast<const __half*>(zp) : nullptr;
 
     // Packed 4-bit weight rows are [N, k_blocks, block_size/2] bytes. The row
     // stride must use k_blocks (= ceil(K/block_size)), NOT K/2: when K is not a
@@ -819,9 +823,9 @@ void matmul_nbits_gemv_kernel(
 
     const bool has_zp = (zp != nullptr);
 
-    // Helper: read zero-point for (n_idx, grp) — FP16 when COL_MAJOR
+    // Helper: read zero-point for (n_idx, grp) — FP16 when ZP_FP16
     auto read_zp = [&](int64_t nidx, int64_t grp) __attribute__((always_inline)) -> float {
-        if constexpr (COL_MAJOR)
+        if constexpr (ZP_FP16)
             return static_cast<float>(zp_fp16[nidx * k_blocks + grp]);
         else
             return static_cast<float>(zp[nidx * k_blocks + grp]);
@@ -1653,8 +1657,10 @@ static void launchGemvConfig(
     // M (see read_a), which ROCm 7.16 compiles to a 64-bit multiply per element:
     // +30% instructions in the decode loop, 1.2x slower on average, up to 1.9x.
     // A gfx1151 build keeps the col-major kernel at TILE_N = 16 (see
-    // GEMV4_KEEP_COL_TN16).
-    if (col_major && M == 1 && zp == nullptr && batch == 1 &&
+    // GEMV4_KEEP_COL_TN16). With zero points the same holds as long as they
+    // keep the FP16 format the col-major callers pass (zp16).
+    const bool zp16 = col_major && zp != nullptr;
+    if (col_major && M == 1 && batch == 1 &&
         !(c.tile_n > 8 && gemvCodeObjectVgprsPerSimd() >= 1536))
         col_major = false;
     dim3 grid(static_cast<unsigned>((N + c.tile_n - 1) / c.tile_n),
@@ -1667,6 +1673,10 @@ static void launchGemvConfig(
         if (col_major) \
             hipLaunchKernelGGL( \
                 HIP_KERNEL_NAME(matmul_nbits_gemv_kernel<BS, TN, true>), \
+                grid, block, 0, stream, A, B, sc, zp, bi, out, M, N, K, bs); \
+        else if (zp16) \
+            hipLaunchKernelGGL( \
+                HIP_KERNEL_NAME(matmul_nbits_gemv_kernel<BS, TN, false, 1, true>), \
                 grid, block, 0, stream, A, B, sc, zp, bi, out, M, N, K, bs); \
         else \
             hipLaunchKernelGGL( \

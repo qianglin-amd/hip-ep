@@ -84,6 +84,8 @@ void logError(const char *fmt, ...) {
 struct Kernels {
   decltype(&hip_ggml_set_rows) setRows = nullptr;
   decltype(&hip_ggml_cpy) cpy = nullptr;
+  decltype(&hip_ggml_flash_attn_ext) flashAttn = nullptr;
+  decltype(&hip_ggml_flash_attn_workspace) flashAttnWorkspace = nullptr;
 };
 
 fs::path thisModuleDirectory() {
@@ -134,18 +136,22 @@ const Kernels &kernels(const std::string &arch) {
                                    LOAD_WITH_ALTERED_SEARCH_PATH);
       if (!lib)
         continue;
-      k.setRows = reinterpret_cast<decltype(k.setRows)>(
-          GetProcAddress(lib, "hip_ggml_set_rows"));
-      k.cpy = reinterpret_cast<decltype(k.cpy)>(
-          GetProcAddress(lib, "hip_ggml_cpy"));
+      auto sym = [&](const char *name) {
+        return reinterpret_cast<void *>(GetProcAddress(lib, name));
+      };
 #else
       void *lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
       if (!lib)
         continue;
-      k.setRows = reinterpret_cast<decltype(k.setRows)>(
-          dlsym(lib, "hip_ggml_set_rows"));
-      k.cpy = reinterpret_cast<decltype(k.cpy)>(dlsym(lib, "hip_ggml_cpy"));
+      auto sym = [&](const char *name) { return dlsym(lib, name); };
 #endif
+      k.setRows =
+          reinterpret_cast<decltype(k.setRows)>(sym("hip_ggml_set_rows"));
+      k.cpy = reinterpret_cast<decltype(k.cpy)>(sym("hip_ggml_cpy"));
+      k.flashAttn = reinterpret_cast<decltype(k.flashAttn)>(
+          sym("hip_ggml_flash_attn_ext"));
+      k.flashAttnWorkspace = reinterpret_cast<decltype(k.flashAttnWorkspace)>(
+          sym("hip_ggml_flash_attn_workspace"));
       if (k.setRows && k.cpy)
         return;
     }
@@ -496,6 +502,9 @@ struct BackendContext {
   std::unordered_map<const ggml_tensor *, std::vector<uint8_t>> traceSeen;
   void *scratch = nullptr;
   size_t scratchSize = 0;
+  // Split-key partial results of the native FLASH_ATTN_EXT kernel.
+  void *attnWorkspace = nullptr;
+  size_t attnWorkspaceSize = 0;
   std::string name;
 
   void dropAddressCaches() {
@@ -512,6 +521,8 @@ struct BackendContext {
     dropAddressCaches();
     if (scratch)
       (void)hipFree(scratch);
+    if (attnWorkspace)
+      (void)hipFree(attnWorkspace);
     if (stream)
       (void)hipStreamDestroy(stream);
   }
@@ -758,12 +769,74 @@ bool buildPlan(BackendContext *ctx, ggml_cgraph *graph, Plan &plan,
   return true;
 }
 
+bool runFlashAttn(BackendContext *ctx, const Kernels &k, ggml_tensor *node,
+                  std::string &error) {
+  if (!k.flashAttn || !k.flashAttnWorkspace) {
+    error = "hip_ggml_flash_attn_ext is unavailable";
+    return false;
+  }
+  const ggml_tensor *q = node->src[0], *kt = node->src[1], *v = node->src[2];
+  const ggml_tensor *mask = node->src[3], *sinks = node->src[4];
+  hip_ggml_flash_attn_args a{};
+  a.q = q->data;
+  a.q_dtype = hipDtype(q->type);
+  a.k = kt->data;
+  a.v = v->data;
+  a.mask = mask ? mask->data : nullptr;
+  a.sinks = sinks ? static_cast<const float *>(sinks->data) : nullptr;
+  a.dst = node->data;
+  for (int i = 0; i < 4; ++i) {
+    a.q_nb[i] = static_cast<int64_t>(q->nb[i]);
+    a.k_nb[i] = static_cast<int64_t>(kt->nb[i]);
+    a.v_nb[i] = static_cast<int64_t>(v->nb[i]);
+    a.dst_nb[i] = static_cast<int64_t>(node->nb[i]);
+    a.mask_ne[i] = mask ? mask->ne[i] : 1;
+    a.mask_nb[i] = mask ? static_cast<int64_t>(mask->nb[i]) : 0;
+  }
+  a.head_dim = q->ne[0];
+  a.n_tokens = q->ne[1];
+  a.n_heads = q->ne[2];
+  a.n_seqs = q->ne[3];
+  a.n_kv = kt->ne[1];
+  a.n_kv_heads = kt->ne[2];
+  a.n_kv_seqs = kt->ne[3];
+  a.scale = ggml_get_op_params_f32(node, 0);
+  a.max_bias = ggml_get_op_params_f32(node, 1);
+  a.softcap = ggml_get_op_params_f32(node, 2);
+  const size_t need = k.flashAttnWorkspace(&a);
+  if (need == SIZE_MAX) {
+    error = "FLASH_ATTN_EXT arguments are not supported by the native kernel";
+    return false;
+  }
+  if (need > ctx->attnWorkspaceSize) {
+    // The previous user of the workspace may still be running.
+    HIPEP_CHECK(hipStreamSynchronize(ctx->stream));
+    if (ctx->attnWorkspace)
+      (void)hipFree(ctx->attnWorkspace);
+    ctx->attnWorkspaceSize = 0;
+    if (hipMalloc(&ctx->attnWorkspace, need) != hipSuccess) {
+      ctx->attnWorkspace = nullptr;
+      error = "attention workspace allocation failed";
+      return false;
+    }
+    ctx->attnWorkspaceSize = need;
+  }
+  const int rc = k.flashAttn(ctx->stream, &a, ctx->attnWorkspace);
+  if (rc != 0) {
+    error = "native FLASH_ATTN_EXT failed (" + std::to_string(rc) + ")";
+    return false;
+  }
+  return true;
+}
+
 bool runNative(BackendContext *ctx, ggml_tensor *node, std::string &error) {
   const Kernels &k = kernels(ctx->device->arch);
   if (!k.setRows || !k.cpy) {
     error = "hip_ggml_* kernels are unavailable";
     return false;
   }
+  if (node->op == GGML_OP_FLASH_ATTN_EXT)
+    return runFlashAttn(ctx, k, node, error);
   int rc = 0;
   if (node->op == GGML_OP_SET_ROWS) {
     // The node is a view of the destination (src[2]) with its layout.

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <numeric>
@@ -236,6 +237,32 @@ public:
     return out;
   }
 
+  // An op with several results, typed like `results` (a result with `none`
+  // set is an omitted optional output).
+  std::vector<Val> emitResults(const std::string &op,
+                               const std::vector<Val> &ins,
+                               const std::string &attrs,
+                               std::vector<Val> results) {
+    const std::string base = fresh();
+    for (size_t i = 0; i < results.size(); ++i)
+      results[i].id = base + "#" + std::to_string(i);
+    body_ << "    " << base << ":" << results.size() << " = \"onnx." << op
+          << "\"(";
+    for (size_t i = 0; i < ins.size(); ++i)
+      body_ << (i ? ", " : "") << ins[i].id;
+    body_ << ")";
+    if (!attrs.empty())
+      body_ << " {" << attrs << "}";
+    body_ << " : (";
+    for (size_t i = 0; i < ins.size(); ++i)
+      body_ << (i ? ", " : "") << type(ins[i]);
+    body_ << ") -> (";
+    for (size_t i = 0; i < results.size(); ++i)
+      body_ << (i ? ", " : "") << type(results[i]);
+    body_ << ")\n";
+    return results;
+  }
+
   Val none() {
     Val v{fresh(), {}, Elt::F32, true};
     body_ << "    " << v.id << " = \"onnx.NoValue\"() {value} : () -> none\n";
@@ -314,12 +341,19 @@ public:
                 {v.shape[0] + after}, v.elt);
   }
 
+  // Casting a value twice to one type reuses the first Cast, so that a value
+  // read by several consumers has one Cast for cast-folding patterns to match.
   Val cast(const Val &v, Elt to) {
     if (v.elt == to)
       return v;
-    return emit("Cast", {v},
-                std::string("saturate = 1 : si64, to = ") + eltName(to),
-                v.shape, to);
+    const std::string key = v.id + ":" + eltName(to);
+    auto it = casts_.find(key);
+    if (it != casts_.end())
+      return it->second;
+    Val c = emit("Cast", {v},
+                 std::string("saturate = 1 : si64, to = ") + eltName(to),
+                 v.shape, to);
+    return casts_.emplace(key, c).first->second;
   }
 
   std::string body() const { return body_.str(); }
@@ -330,6 +364,7 @@ private:
   std::ostringstream body_;
   int next_ = 0;
   std::unordered_map<std::string, Val> i64Consts_;
+  std::unordered_map<std::string, Val> casts_;
 };
 
 bool wholeCoverage(const ggml_tensor *node, const ggml_tensor *root) {
@@ -475,6 +510,14 @@ private:
         continue;
       fusedNorms_.insert(norm);
       fusedMuls_.insert(node);
+      // A residual ADD feeding the norm joins it as well.
+      const ggml_tensor *add = norm->src[0];
+      if (add->op == GGML_OP_ADD && !add->view_src && inSegment(add) &&
+          add->type == GGML_TYPE_F32 && add->src[0]->type == GGML_TYPE_F32 &&
+          add->src[1]->type == GGML_TYPE_F32 &&
+          ggml_are_same_shape(add, add->src[0]) &&
+          ggml_are_same_shape(add, add->src[1]) && !skipAdds_.count(add))
+        skipAdds_[add] = node;
     }
   }
 
@@ -687,8 +730,15 @@ private:
   }
 
   Val lowerBinary(const ggml_tensor *node) {
-    if (fusedMuls_.count(node))
+    if (fusedMuls_.count(node)) {
+      auto skipped = skipNormOut_.find(node);
+      if (skipped != skipNormOut_.end())
+        return skipped->second;
       return lowerRmsNorm(node->src[0], node->src[1]);
+    }
+    auto skipAdd = skipAdds_.find(node);
+    if (skipAdd != skipAdds_.end())
+      return lowerSkipNorm(node, skipAdd->second);
     const ggml_tensor *a = node->src[0];
     const ggml_tensor *c = node->src[1];
     for (int k = 0; k < 4; ++k)
@@ -719,6 +769,30 @@ private:
     if (bias != 0.0f)
       r = b_.emit("Add", {r, b_.splat(bias, elt, {1})}, "", shape4(node), elt);
     return b_.reshape(r, shape4(node));
+  }
+
+  // A residual ADD whose sum is RMS-normalized and scaled by a weight (`mul`)
+  // becomes one SkipSimplifiedLayerNormalization; the ADD takes its sum
+  // output and `mul` its normalized output. The weight is rounded to f16 so
+  // that SkipNormCastFold can fold the casts of the skip input and of the
+  // normalized output into the kernel as well.
+  Val lowerSkipNorm(const ggml_tensor *add, const ggml_tensor *mul) {
+    const ggml_tensor *norm = mul->src[0];
+    const int64_t d = norm->ne[0];
+    Val skip = b_.cast(valueOf(add->src[0]), Elt::F32);
+    Val input = b_.cast(valueOf(add->src[1]), Elt::F32);
+    Val gamma = b_.cast(
+        b_.cast(b_.reshape(valueOf(mul->src[1]), {d}), Elt::F16), Elt::F32);
+    Val sum{"", shape4(add), Elt::F32};
+    Val omitted{"", {}, Elt::F32, true};
+    std::vector<Val> r =
+        b_.emitResults("Custom", {input, skip, gamma},
+                       "function_name = \"SkipSimplifiedLayerNormalization\", "
+                       "domain_name = \"com.microsoft\", epsilon = " +
+                           fmtFloat(opParamF32(norm, 0)) + " : f32",
+                       {sum, omitted, omitted, sum});
+    skipNormOut_[mul] = r[0];
+    return r[3];
   }
 
   // RMS_NORM (optionally fused with the following MUL by `weight`).
@@ -1040,6 +1114,9 @@ private:
   std::unordered_map<const ggml_tensor *, int> index_;
   std::unordered_map<const ggml_tensor *, int> uses_;
   std::unordered_set<const ggml_tensor *> fusedNorms_, fusedMuls_;
+  // Residual ADD -> the MUL ending its fused norm, and that MUL's value.
+  std::unordered_map<const ggml_tensor *, const ggml_tensor *> skipAdds_;
+  std::unordered_map<const ggml_tensor *, Val> skipNormOut_;
   std::string error_;
 };
 
@@ -1097,6 +1174,44 @@ const ggml_tensor *storageRoot(const ggml_tensor *t) {
   return t->view_src ? t->view_src : t;
 }
 
+// FLASH_ATTN_EXT that the native hip_ggml_flash_attn_ext kernel covers; it
+// reads Q, K, V and the mask in place and never materializes the scores.
+// Other forms are lowered to the decomposed ONNX graph (lowerFlashAttn).
+// GGML_HIPEP_FUSED_ATTN=0 lowers every form.
+static bool nativeFlashAttn(const ggml_tensor *node) {
+  static const bool enabled = [] {
+    const char *v = std::getenv("GGML_HIPEP_FUSED_ATTN");
+    return !v || std::strcmp(v, "0") != 0;
+  }();
+  if (!enabled || node->op != GGML_OP_FLASH_ATTN_EXT || node->src[5] ||
+      ggml_get_op_params_i32(node, 5) != 0)
+    return false;
+  const ggml_tensor *q = node->src[0], *k = node->src[1], *v = node->src[2];
+  const ggml_tensor *mask = node->src[3], *sinks = node->src[4];
+  const int64_t D = q->ne[0];
+  if ((D != 64 && D != 96 && D != 128 && D != 256) || k->ne[0] != D ||
+      v->ne[0] != D)
+    return false;
+  if ((q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) ||
+      q->nb[0] != ggml_type_size(q->type))
+    return false;
+  for (const ggml_tensor *kv : {k, v})
+    if (kv->type != GGML_TYPE_F16 || kv->nb[0] != 2 || kv->nb[1] % 16 ||
+        kv->nb[2] % 16 || kv->nb[3] % 16)
+      return false;
+  if (k->ne[2] == 0 || q->ne[2] % k->ne[2] != 0 || k->ne[3] == 0 ||
+      q->ne[3] % k->ne[3] != 0 || v->ne[1] != k->ne[1] ||
+      v->ne[2] != k->ne[2] || v->ne[3] != k->ne[3])
+    return false;
+  if (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != 2 ||
+               mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1]))
+    return false;
+  if (sinks && (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != q->ne[2] ||
+                !ggml_is_contiguous(sinks)))
+    return false;
+  return node->type == GGML_TYPE_F32 && node->nb[0] == 4;
+}
+
 // Kind by op and layout alone, ignoring whether the node is scheduled.
 static NodeKind classifyOp(const ggml_tensor *node) {
   switch (node->op) {
@@ -1109,6 +1224,8 @@ static NodeKind classifyOp(const ggml_tensor *node) {
   default:
     break;
   }
+  if (nativeFlashAttn(node))
+    return NodeKind::SideEffect;
   if (!node->view_src)
     return NodeKind::Functional;
   if (node->op == GGML_OP_SET_ROWS)
@@ -1153,6 +1270,8 @@ bool canExecuteNode(const ggml_tensor *node, std::string *reason) {
         return no("in-place copy type");
       return true;
     }
+    if (node->op == GGML_OP_FLASH_ATTN_EXT)
+      return true;
     return no("partial in-place write");
   }
 
