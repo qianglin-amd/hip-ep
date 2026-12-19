@@ -234,7 +234,8 @@ bool supports(const hipep_backend_split_desc &desc,
   if (op == "MUL_MAT" && node.src[0] >= 0 &&
       static_cast<size_t>(node.src[0]) < desc.n_tensors) {
     const int32_t type = tensorAt(desc, static_cast<size_t>(node.src[0])).type;
-    if (!isDenseType(type) && !isKQuantType(type)) {
+    const bool bf16Weight = hip::ggml::typeName(type).value_or("") == "bf16";
+    if (!isDenseType(type) && !isKQuantType(type) && !bf16Weight) {
       if (std::optional<llvm::StringRef> reason =
               packedMatmulRefusal(desc, node, packedEncodings)) {
         logRefusal(node, *reason);
