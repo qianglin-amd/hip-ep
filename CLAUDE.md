@@ -38,6 +38,7 @@ The generated model ABI uses `inference_compute(state, inputs)`. Graph outputs a
 | Numeric and model tests | `test/numeric/`, `test/python/` |
 | Design documentation | `docs/design/` |
 | ggml graphs and `libhipep_backend` (llama.cpp's ggml-hip with `GGML_HIP_HIPEP`, `HIPDNN_EP_BUILD_GGML`) | `lib/Dialect/Ggml/`, `lib/Conversion/GgmlToHip/`, `lib/Frontend/Ggml/`, `lib/HipepBackend/`, [docs/design/ggml-backend.md](docs/design/ggml-backend.md) |
+| Standalone GGUF runtime `hipep-gguf` (`HIPDNN_EP_BUILD_GGUF_RUNTIME`) | `lib/GgufRuntime/`, `tools/hipep-gguf/`, [docs/design/gguf-runtime.md](docs/design/gguf-runtime.md) |
 
 ## Build, test, and lint
 

@@ -1,0 +1,987 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+#include "Kernels.h"
+
+#include "GgufFile.h"
+
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <type_traits>
+
+namespace hipep::gguf::kernels {
+
+namespace {
+
+constexpr int kBlock = 256;
+
+__device__ inline float warpSum(float v) {
+  for (int offset = warpSize / 2; offset > 0; offset /= 2)
+    v += __shfl_xor(v, offset);
+  return v;
+}
+
+__device__ inline float warpMax(float v) {
+  for (int offset = warpSize / 2; offset > 0; offset /= 2)
+    v = fmaxf(v, __shfl_xor(v, offset));
+  return v;
+}
+
+// The sum over the block; every thread gets it. `scratch` holds a float per
+// warp.
+__device__ inline float blockSum(float v, float *scratch) {
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  const int warps = (blockDim.x + warpSize - 1) / warpSize;
+  v = warpSum(v);
+  __syncthreads();
+  if (lane == 0)
+    scratch[warp] = v;
+  __syncthreads();
+  float total = 0.0f;
+  for (int w = 0; w < warps; ++w)
+    total += scratch[w];
+  return total;
+}
+
+__device__ inline float blockMax(float v, float *scratch) {
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  const int warps = (blockDim.x + warpSize - 1) / warpSize;
+  v = warpMax(v);
+  __syncthreads();
+  if (lane == 0)
+    scratch[warp] = v;
+  __syncthreads();
+  float m = -INFINITY;
+  for (int w = 0; w < warps; ++w)
+    m = fmaxf(m, scratch[w]);
+  return m;
+}
+
+__device__ inline float sigmoidf(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ inline float siluf(float x) { return x / (1.0f + __expf(-x)); }
+__device__ inline float softplusf(float x) {
+  return x > 20.0f ? x : log1pf(__expf(x));
+}
+
+unsigned blocksFor(int64_t n, int block = kBlock) {
+  return static_cast<unsigned>((n + block - 1) / block);
+}
+
+hipError_t launched() { return hipGetLastError(); }
+
+// --------------------------------------------------------------------------
+
+__global__ void repeatStreamsKernel(const float *x, float *res, int64_t T,
+                                    int64_t hc, int64_t E) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= T * hc * E)
+    return;
+  const int64_t e = i % E;
+  const int64_t t = i / (hc * E);
+  res[i] = x[t * E + e];
+}
+
+__global__ void rmsNormRowsKernel(const float *in, int64_t inStride,
+                                  const float *gamma, int64_t gammaRows,
+                                  float *out, int64_t outStride, int64_t width,
+                                  float eps) {
+  __shared__ float scratch[32];
+  const int64_t row = blockIdx.x;
+  const float *x = in + row * inStride;
+  float sum = 0.0f;
+  for (int64_t i = threadIdx.x; i < width; i += blockDim.x)
+    sum += x[i] * x[i];
+  sum = blockSum(sum, scratch);
+  const float scale = rsqrtf(sum / static_cast<float>(width) + eps);
+  const float *g = gamma ? gamma + (row % gammaRows) * width : nullptr;
+  float *y = out + row * outStride;
+  for (int64_t i = threadIdx.x; i < width; i += blockDim.x)
+    y[i] = g ? x[i] * scale * g[i] : x[i] * scale;
+}
+
+__global__ void hcLowRankKernel(const float *x, int64_t ld, float *lo,
+                                float *injw, int64_t T, int64_t lowRank,
+                                int64_t hc, float scale) {
+  const int64_t width = lowRank + (injw ? hc : 0);
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= T * width)
+    return;
+  const int64_t t = i / width;
+  const int64_t c = i % width;
+  const float v = x[t * ld + c] * scale;
+  if (c < lowRank)
+    lo[t * lowRank + c] = siluf(v);
+  else
+    injw[t * hc + (c - lowRank)] = 2.0f * sigmoidf(v);
+}
+
+// A Q8_0 block: an F16 scale, then 32 int8 values, 34 bytes 2-aligned.
+constexpr int kQ8_0Bytes = 34;
+constexpr int kHcMaxTokens = 4;
+
+// The dot product of a Q8_0 block's values with 32 floats (16-aligned).
+__device__ inline float q8_0Dot(const uint8_t *block, const float *x) {
+  const uint16_t *h = reinterpret_cast<const uint16_t *>(block);
+  const float d = __half2float(__ushort_as_half(h[0]));
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float4 xv = reinterpret_cast<const float4 *>(x)[i];
+    const uint16_t u0 = h[1 + 2 * i], u1 = h[2 + 2 * i];
+    sum += static_cast<float>(static_cast<int8_t>(u0 & 0xff)) * xv.x +
+           static_cast<float>(static_cast<int8_t>(u0 >> 8)) * xv.y +
+           static_cast<float>(static_cast<int8_t>(u1 & 0xff)) * xv.z +
+           static_cast<float>(static_cast<int8_t>(u1 >> 8)) * xv.w;
+  }
+  return sum * d;
+}
+
+// Block c: column c over K split between the block's threads.
+__global__ void hcDownQ8_0Kernel(const float *xn, const uint8_t *w, float *lo,
+                                 float *injw, int64_t T, int64_t K,
+                                 int64_t lowRank, int64_t hc, float scale) {
+  __shared__ float scratch[32];
+  const int64_t c = blockIdx.x;
+  const int64_t blocks = K / 32;
+  const uint8_t *row = w + c * blocks * kQ8_0Bytes;
+  float acc[kHcMaxTokens] = {};
+  for (int64_t b = threadIdx.x; b < blocks; b += blockDim.x)
+    for (int m = 0; m < kHcMaxTokens; ++m)
+      if (m < T)
+        acc[m] += q8_0Dot(row + b * kQ8_0Bytes, xn + m * K + b * 32);
+  for (int m = 0; m < kHcMaxTokens; ++m) {
+    if (m >= T)
+      break;
+    const float v = blockSum(acc[m], scratch) * scale;
+    if (threadIdx.x == 0) {
+      if (c < lowRank)
+        lo[m * lowRank + c] = siluf(v);
+      else
+        injw[m * hc + (c - lowRank)] = 2.0f * sigmoidf(v);
+    }
+  }
+}
+
+// Block: 8 consecutive columns e of every stream, 8 threads a weight row (a
+// row of lowRank values is lowRank / 32 blocks; each thread takes every 8th).
+constexpr int kHcUpColumns = 8;
+constexpr int kHcUpThreadsPerRow = 8;
+
+__global__ void hcUpMixQ8_0Kernel(const float *lo, const uint8_t *w,
+                                  const float *xn, float *out, int64_t T,
+                                  int64_t hc, int64_t E, int64_t lowRank) {
+  // gates [token][stream][column]
+  __shared__ float gates[kHcMaxTokens][8][kHcUpColumns];
+  const int64_t e0 = static_cast<int64_t>(blockIdx.x) * kHcUpColumns;
+  const int64_t blocks = lowRank / 32;
+  const int rowsPerPass = blockDim.x / kHcUpThreadsPerRow;
+  const int part = threadIdx.x % kHcUpThreadsPerRow;
+  for (int r = threadIdx.x / kHcUpThreadsPerRow; r < hc * kHcUpColumns;
+       r += rowsPerPass) {
+    const int stream = r / kHcUpColumns;
+    const int col = r % kHcUpColumns;
+    const int64_t e = e0 + col;
+    float acc[kHcMaxTokens] = {};
+    if (e < E) {
+      const uint8_t *row = w + (stream * E + e) * blocks * kQ8_0Bytes;
+      for (int64_t b = part; b < blocks; b += kHcUpThreadsPerRow)
+        for (int m = 0; m < kHcMaxTokens; ++m)
+          if (m < T)
+            acc[m] += q8_0Dot(row + b * kQ8_0Bytes, lo + m * lowRank + b * 32);
+    }
+    for (int m = 0; m < kHcMaxTokens; ++m) {
+      float v = acc[m];
+      for (int offset = kHcUpThreadsPerRow / 2; offset > 0; offset /= 2)
+        v += __shfl_xor(v, offset);
+      if (part == 0 && m < T)
+        gates[m][stream][col] = v;
+    }
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < T * kHcUpColumns; i += blockDim.x) {
+    const int m = i / kHcUpColumns;
+    const int col = i % kHcUpColumns;
+    const int64_t e = e0 + col;
+    if (e >= E)
+      continue;
+    float acc = 0.0f;
+    for (int64_t s = 0; s < hc; ++s)
+      acc += xn[(m * hc + s) * E + e] * sigmoidf(gates[m][s][col]);
+    out[m * E + e] = acc * (1.0f / static_cast<float>(hc));
+  }
+}
+
+__global__ void hcPreMixKernel(const float *xn, const float *gate, float *out,
+                               int64_t T, int64_t hc, int64_t E) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= T * E)
+    return;
+  const int64_t t = i / E;
+  const int64_t e = i % E;
+  float acc = 0.0f;
+  for (int64_t s = 0; s < hc; ++s) {
+    const int64_t j = (t * hc + s) * E + e;
+    acc += xn[j] * sigmoidf(gate[j]);
+  }
+  out[i] = acc * (1.0f / static_cast<float>(hc));
+}
+
+__global__ void hcPostMixKernel(float *res, const float *block,
+                                const float *injw, int64_t T, int64_t hc,
+                                int64_t E) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= T * hc * E)
+    return;
+  const int64_t e = i % E;
+  const int64_t ts = i / E; // t * hc + s
+  const int64_t t = ts / hc;
+  res[i] += block[t * E + e] * injw[ts];
+}
+
+template <typename W> __device__ inline float loadWeight(const W *w, int64_t i);
+template <> __device__ inline float loadWeight<float>(const float *w, int64_t i) {
+  return w[i];
+}
+template <> __device__ inline float loadWeight<__half>(const __half *w, int64_t i) {
+  return __half2float(w[i]);
+}
+template <>
+__device__ inline float loadWeight<__hip_bfloat16>(const __hip_bfloat16 *w,
+                                                   int64_t i) {
+  return __bfloat162float(w[i]);
+}
+
+// A 64 x 64 output tile per block of 16 x 16 threads, each 4 x 4 outputs.
+constexpr int kTile = 64;
+constexpr int kTileK = 16;
+
+template <typename W>
+__global__ void denseMatmulKernel(const float *act, const W *w, float *out,
+                                  int64_t M, int64_t N, int64_t K) {
+  __shared__ float As[kTileK][kTile + 1];
+  __shared__ float Ws[kTileK][kTile + 1];
+  const int tx = threadIdx.x % 16;
+  const int ty = threadIdx.x / 16;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * kTile;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kTile;
+  float acc[4][4] = {};
+  for (int64_t k0 = 0; k0 < K; k0 += kTileK) {
+    for (int i = threadIdx.x; i < kTile * kTileK; i += 256) {
+      const int r = i / kTileK;
+      const int c = i % kTileK;
+      const int64_t m = m0 + r, n = n0 + r, k = k0 + c;
+      As[c][r] = (m < M && k < K) ? act[m * K + k] : 0.0f;
+      Ws[c][r] = (n < N && k < K) ? loadWeight<W>(w, n * K + k) : 0.0f;
+    }
+    __syncthreads();
+    for (int c = 0; c < kTileK; ++c) {
+      float a[4], b[4];
+      for (int i = 0; i < 4; ++i) {
+        a[i] = As[c][ty * 4 + i];
+        b[i] = Ws[c][tx * 4 + i];
+      }
+      for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+          acc[i][j] += a[i] * b[j];
+    }
+    __syncthreads();
+  }
+  for (int i = 0; i < 4; ++i) {
+    const int64_t m = m0 + ty * 4 + i;
+    if (m >= M)
+      continue;
+    for (int j = 0; j < 4; ++j) {
+      const int64_t n = n0 + tx * 4 + j;
+      if (n < N)
+        out[m * N + n] = acc[i][j];
+    }
+  }
+}
+
+// A few rows: the rows' dot products side by side, the weight read in vectors
+// of VecOf<W>::kCount values. Many columns: a warp a column, a block
+// kGemvColumns of them whatever the wave size. Few columns: a block a column.
+constexpr int kGemvMaxRows = 8;
+constexpr int kGemvColumns = 8;
+constexpr int64_t kGemvBlockPerColumnBelow = 1024;
+
+template <typename W> struct VecOf;
+template <> struct VecOf<float> {
+  static constexpr int kCount = 4;
+  __device__ static void load(const float *p, float *v) {
+    const float4 x = *reinterpret_cast<const float4 *>(p);
+    v[0] = x.x;
+    v[1] = x.y;
+    v[2] = x.z;
+    v[3] = x.w;
+  }
+};
+template <> struct VecOf<__half> {
+  static constexpr int kCount = 8;
+  __device__ static void load(const __half *p, float *v) {
+    const uint4 x = *reinterpret_cast<const uint4 *>(p);
+    const uint32_t words[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[2 * i] = __half2float(__ushort_as_half(static_cast<uint16_t>(words[i] & 0xffff)));
+      v[2 * i + 1] = __half2float(__ushort_as_half(static_cast<uint16_t>(words[i] >> 16)));
+    }
+  }
+};
+template <> struct VecOf<__hip_bfloat16> {
+  static constexpr int kCount = 8;
+  __device__ static void load(const __hip_bfloat16 *p, float *v) {
+    const uint4 x = *reinterpret_cast<const uint4 *>(p);
+    const uint32_t words[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[2 * i] = __uint_as_float(words[i] << 16);
+      v[2 * i + 1] = __uint_as_float(words[i] & 0xffff0000u);
+    }
+  }
+};
+
+// The partial dot products of this thread's vectors of row `wr`, threads
+// `first`, `first + stride`, ... of K / kCount vectors.
+template <typename W>
+__device__ inline void gemvPartial(const float *act, const W *wr, int64_t M,
+                                   int64_t K, int64_t first, int64_t stride,
+                                   float *acc) {
+  constexpr int V = VecOf<W>::kCount;
+  for (int64_t k = first * V; k < K; k += stride * V) {
+    float wv[V];
+    VecOf<W>::load(wr + k, wv);
+    for (int m = 0; m < kGemvMaxRows; ++m) {
+      if (m >= M)
+        break;
+      const float *x = act + m * K + k;
+#pragma unroll
+      for (int i = 0; i < V; ++i)
+        acc[m] += x[i] * wv[i];
+    }
+  }
+}
+
+template <typename W>
+__global__ void denseGemvKernel(const float *act, const W *w, float *out,
+                                int64_t M, int64_t N, int64_t K) {
+  const int warpsPerBlock = blockDim.x / warpSize;
+  const int lane = threadIdx.x % warpSize;
+  const int64_t first = static_cast<int64_t>(blockIdx.x) * kGemvColumns;
+  const int64_t last = first + kGemvColumns < N ? first + kGemvColumns : N;
+  for (int64_t n = first + threadIdx.x / warpSize; n < last; n += warpsPerBlock) {
+    float acc[kGemvMaxRows] = {};
+    gemvPartial<W>(act, w + n * K, M, K, lane, warpSize, acc);
+    for (int m = 0; m < kGemvMaxRows; ++m) {
+      if (m >= M)
+        break;
+      const float v = warpSum(acc[m]);
+      if (lane == 0)
+        out[m * N + n] = v;
+    }
+  }
+}
+
+template <typename W>
+__global__ void denseGemvColumnKernel(const float *act, const W *w, float *out,
+                                      int64_t M, int64_t N, int64_t K) {
+  __shared__ float scratch[32];
+  const int64_t n = blockIdx.x;
+  float acc[kGemvMaxRows] = {};
+  gemvPartial<W>(act, w + n * K, M, K, threadIdx.x, blockDim.x, acc);
+  for (int m = 0; m < kGemvMaxRows; ++m) {
+    if (m >= M)
+      break;
+    const float v = blockSum(acc[m], scratch);
+    if (threadIdx.x == 0)
+      out[m * N + n] = v;
+  }
+}
+
+// One warp a token: each lane keeps E / warpSize logits in registers, so the
+// softmax and the k picks are shuffles, with no block barrier.
+constexpr int kRouteMaxPerLane = 16;
+
+__global__ void moeRouteWarpKernel(const float *logits, int32_t *ids,
+                                   float *weights, int64_t E, int64_t k,
+                                   float scale) {
+  if (threadIdx.x >= warpSize)
+    return;
+  const int lane = threadIdx.x;
+  const int64_t t = blockIdx.x;
+  const float *x = logits + t * E;
+  float p[kRouteMaxPerLane];
+  float m = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < kRouteMaxPerLane; ++i) {
+    const int64_t e = static_cast<int64_t>(i) * warpSize + lane;
+    p[i] = e < E ? x[e] : -INFINITY;
+    m = fmaxf(m, p[i]);
+  }
+  m = warpMax(m);
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kRouteMaxPerLane; ++i) {
+    const int64_t e = static_cast<int64_t>(i) * warpSize + lane;
+    p[i] = e < E ? __expf(p[i] - m) : -1.0f;
+    sum += e < E ? p[i] : 0.0f;
+  }
+  const float inv = 1.0f / warpSum(sum);
+#pragma unroll
+  for (int i = 0; i < kRouteMaxPerLane; ++i)
+    if (p[i] >= 0.0f)
+      p[i] *= inv;
+
+  float picked = 0.0f;
+  for (int64_t j = 0; j < k; ++j) {
+    float best = -1.0f;
+    int bestIndex = 0x7fffffff;
+#pragma unroll
+    for (int i = 0; i < kRouteMaxPerLane; ++i) {
+      const int e = i * warpSize + lane;
+      if (p[i] > best) {
+        best = p[i];
+        bestIndex = e;
+      }
+    }
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+      const float ov = __shfl_xor(best, offset);
+      const int oi = __shfl_xor(bestIndex, offset);
+      if (ov > best || (ov == best && oi < bestIndex)) {
+        best = ov;
+        bestIndex = oi;
+      }
+    }
+    if (bestIndex % warpSize == lane) {
+#pragma unroll
+      for (int i = 0; i < kRouteMaxPerLane; ++i)
+        if (i == bestIndex / warpSize)
+          p[i] = -2.0f;
+    }
+    if (lane == 0) {
+      ids[t * k + j] = bestIndex;
+      weights[t * k + j] = best;
+    }
+    picked += best;
+  }
+  if (lane == 0) {
+    const float denom = fmaxf(picked, 6.103515625e-5f);
+    const float mul = (scale != 0.0f && scale != 1.0f) ? scale : 1.0f;
+    for (int64_t j = 0; j < k; ++j)
+      weights[t * k + j] = weights[t * k + j] / denom * mul;
+  }
+}
+
+__global__ void moeRouteKernel(const float *logits, int32_t *ids,
+                               float *weights, int64_t E, int64_t k,
+                               float scale) {
+  extern __shared__ float probs[];
+  __shared__ float scratch[32];
+  __shared__ float pickValue[32];
+  __shared__ int pickIndex[32];
+  const int64_t t = blockIdx.x;
+  const float *x = logits + t * E;
+  float m = -INFINITY;
+  for (int64_t e = threadIdx.x; e < E; e += blockDim.x)
+    m = fmaxf(m, x[e]);
+  m = blockMax(m, scratch);
+  float sum = 0.0f;
+  for (int64_t e = threadIdx.x; e < E; e += blockDim.x) {
+    const float p = __expf(x[e] - m);
+    probs[e] = p;
+    sum += p;
+  }
+  sum = blockSum(sum, scratch);
+  const float inv = 1.0f / sum;
+  for (int64_t e = threadIdx.x; e < E; e += blockDim.x)
+    probs[e] *= inv;
+  __syncthreads();
+
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  const int warps = (blockDim.x + warpSize - 1) / warpSize;
+  float picked = 0.0f;
+  for (int64_t j = 0; j < k; ++j) {
+    float best = -1.0f;
+    int bestIndex = 0x7fffffff;
+    for (int64_t e = threadIdx.x; e < E; e += blockDim.x) {
+      const float p = probs[e];
+      if (p > best || (p == best && e < bestIndex)) {
+        best = p;
+        bestIndex = static_cast<int>(e);
+      }
+    }
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+      const float ov = __shfl_xor(best, offset);
+      const int oi = __shfl_xor(bestIndex, offset);
+      if (ov > best || (ov == best && oi < bestIndex)) {
+        best = ov;
+        bestIndex = oi;
+      }
+    }
+    if (lane == 0) {
+      pickValue[warp] = best;
+      pickIndex[warp] = bestIndex;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float bv = pickValue[0];
+      int bi = pickIndex[0];
+      for (int w = 1; w < warps; ++w) {
+        if (pickValue[w] > bv || (pickValue[w] == bv && pickIndex[w] < bi)) {
+          bv = pickValue[w];
+          bi = pickIndex[w];
+        }
+      }
+      ids[t * k + j] = bi;
+      weights[t * k + j] = bv;
+      probs[bi] = -2.0f;
+      picked += bv;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const float denom = fmaxf(picked, 6.103515625e-5f);
+    const float mul = (scale != 0.0f && scale != 1.0f) ? scale : 1.0f;
+    for (int64_t j = 0; j < k; ++j)
+      weights[t * k + j] = weights[t * k + j] / denom * mul;
+  }
+}
+
+__global__ void sharedExpertCombineKernel(const float *cur, const float *wGate,
+                                          const float *moe,
+                                          const float *shared, float *out,
+                                          int64_t E) {
+  __shared__ float scratch[32];
+  const int64_t t = blockIdx.x;
+  float dot = 0.0f;
+  for (int64_t e = threadIdx.x; e < E; e += blockDim.x)
+    dot += cur[t * E + e] * wGate[e];
+  dot = blockSum(dot, scratch);
+  const float g = sigmoidf(dot);
+  for (int64_t e = threadIdx.x; e < E; e += blockDim.x)
+    out[t * E + e] = moe[t * E + e] + shared[t * E + e] * g;
+}
+
+constexpr int kMaxConvState = 64;
+
+__global__ void causalConvSiluKernel(const float *x, int64_t xStride,
+                                     float *state, const float *w, float *out,
+                                     int64_t T, int64_t C, int64_t K,
+                                     int64_t dilation) {
+  const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= C)
+    return;
+  const int64_t S = (K - 1) * dilation;
+  auto xv = [&](int64_t i) {
+    return i < S ? state[i * C + c] : x[(i - S) * xStride + c];
+  };
+  const float *wc = w + c * K;
+  for (int64_t t = 0; t < T; ++t) {
+    float acc = 0.0f;
+    for (int64_t j = 0; j < K; ++j)
+      acc += wc[j] * xv(t + j * dilation);
+    out[t * C + c] = siluf(acc);
+  }
+  // Each new row reads a later position than it writes, so ascending order
+  // never reads a row it already replaced.
+  for (int64_t i = 0; i < S; ++i)
+    state[i * C + c] = xv(T + i);
+}
+
+// Blocks (t, y): y < Hk normalizes q head y, y < 2*Hk k head y - Hk, and the
+// last copies v and makes the gates.
+__global__ void gdnPrepareKernel(const float *conv, const float *ba,
+                                 const float *dtBias, const float *ssmA,
+                                 float *q, float *k, float *v, float *gate,
+                                 float *beta, int64_t Hk, int64_t Hv,
+                                 int64_t D, float eps) {
+  __shared__ float scratch[32];
+  const int64_t t = blockIdx.x;
+  const int64_t y = blockIdx.y;
+  const int64_t width = 2 * Hk * D + Hv * D;
+  const float *row = conv + t * width;
+  if (y < 2 * Hk) {
+    const float *src = row + y * D;
+    float sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x)
+      sum += src[d] * src[d];
+    sum = blockSum(sum, scratch);
+    // GGML's L2 norm: RMSNorm with eps / D, then 1 / sqrt(D).
+    const float n = static_cast<float>(D);
+    const float scale = rsqrtf(sum / n + eps / n) * rsqrtf(n);
+    float *dst = y < Hk ? q + (t * Hk + y) * D : k + (t * Hk + (y - Hk)) * D;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x)
+      dst[d] = src[d] * scale;
+    return;
+  }
+  const float *src = row + 2 * Hk * D;
+  for (int64_t i = threadIdx.x; i < Hv * D; i += blockDim.x)
+    v[t * Hv * D + i] = src[i];
+  for (int64_t h = threadIdx.x; h < Hv; h += blockDim.x) {
+    const float b = ba[t * 2 * Hv + h];
+    const float a = ba[t * 2 * Hv + Hv + h];
+    beta[t * Hv + h] = sigmoidf(b);
+    gate[t * Hv + h] = softplusf(a + dtBias[h]) * ssmA[h];
+  }
+}
+
+__global__ void gatedRmsNormKernel(const float *x, const float *z,
+                                   int64_t zTokenStride, const float *w,
+                                   float *out, int64_t H, int64_t D,
+                                   float eps) {
+  __shared__ float scratch[32];
+  const int64_t row = blockIdx.x; // t * H + h
+  const int64_t t = row / H;
+  const int64_t h = row % H;
+  const float *xr = x + row * D;
+  const float *zr = z + t * zTokenStride + h * D;
+  float sum = 0.0f;
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x)
+    sum += xr[d] * xr[d];
+  sum = blockSum(sum, scratch);
+  const float scale = rsqrtf(sum / static_cast<float>(D) + eps);
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x)
+    out[row * D + d] = xr[d] * scale * w[d] * sigmoidf(zr[d]);
+}
+
+__global__ void headNormRopeKernel(const float *src, int64_t srcTokenStride,
+                                   int64_t srcHeadStride, const float *w,
+                                   void *dst, bool dstF16, bool dstAtPos,
+                                   int64_t dstTokenStride, int64_t H,
+                                   int64_t D, int64_t nRot,
+                                   const int64_t *posPtr, float base,
+                                   float eps) {
+  extern __shared__ float vals[];
+  __shared__ float scratch[32];
+  const int64_t t = blockIdx.x;
+  const int64_t h = blockIdx.y;
+  const int64_t pos0 = *posPtr;
+  const int64_t row = dstAtPos ? pos0 + t : t;
+  const float *x = src + t * srcTokenStride + h * srcHeadStride;
+  float scale = 1.0f;
+  if (w) {
+    float sum = 0.0f;
+    for (int64_t d = threadIdx.x; d < D; d += blockDim.x)
+      sum += x[d] * x[d];
+    sum = blockSum(sum, scratch);
+    scale = rsqrtf(sum / static_cast<float>(D) + eps);
+  }
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x)
+    vals[d] = w ? x[d] * scale * w[d] : x[d];
+  __syncthreads();
+  const int64_t half = nRot / 2;
+  const float pos = static_cast<float>(pos0 + t);
+  const float thetaScale = powf(base, -2.0f / static_cast<float>(nRot));
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+    float y = vals[d];
+    if (d < nRot) {
+      const int64_t i = d < half ? d : d - half;
+      const float theta = pos * powf(thetaScale, static_cast<float>(i));
+      const float c = cosf(theta), s = sinf(theta);
+      const float x0 = vals[i], x1 = vals[i + half];
+      y = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
+    }
+    const int64_t o = row * dstTokenStride + h * D + d;
+    if (dstF16)
+      static_cast<__half *>(dst)[o] = __float2half(y);
+    else
+      static_cast<float *>(dst)[o] = y;
+  }
+}
+
+__global__ void causalMaskKernel(__half *mask, int64_t T, int64_t cap,
+                                 const int64_t *pos) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= T * cap)
+    return;
+  const int64_t t = i / cap;
+  const int64_t c = i % cap;
+  mask[i] = c <= *pos + t ? __float2half(0.0f) : __float2half(-INFINITY);
+}
+
+__global__ void sigmoidGateMulKernel(const float *x, const float *gate,
+                                     int64_t gateTokenStride,
+                                     int64_t gateHeadStride, float *out,
+                                     int64_t T, int64_t H, int64_t D) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= T * H * D)
+    return;
+  const int64_t d = i % D;
+  const int64_t h = (i / D) % H;
+  const int64_t t = i / (H * D);
+  out[i] = x[i] * sigmoidf(gate[t * gateTokenStride + h * gateHeadStride + d]);
+}
+
+__global__ void pleGateKernel(const float *keyn, const float *queryn,
+                              const float *value, float *gated, int64_t hc,
+                              int64_t E) {
+  __shared__ float scratch[32];
+  const int64_t t = blockIdx.x;
+  const int64_t s = blockIdx.y;
+  const float *kr = keyn + (t * hc + s) * E;
+  const float *qr = queryn + (t * hc + s) * E;
+  float dot = 0.0f;
+  for (int64_t e = threadIdx.x; e < E; e += blockDim.x)
+    dot += kr[e] * qr[e];
+  dot = blockSum(dot, scratch) * rsqrtf(static_cast<float>(E));
+  const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+  const float sgn = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);
+  const float g = sigmoidf(sgn * mag);
+  for (int64_t e = threadIdx.x; e < E; e += blockDim.x)
+    gated[(t * hc + s) * E + e] = value[t * E + e] * g;
+}
+
+__global__ void add3Kernel(float *res, const float *a, const float *b,
+                           int64_t n) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n)
+    res[i] += a[i] + b[i];
+}
+
+} // namespace
+
+hipError_t repeatStreams(hipStream_t s, const float *x, float *res, int64_t T,
+                         int64_t hc, int64_t E) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(repeatStreamsKernel, dim3(blocksFor(T * hc * E)),
+                     dim3(kBlock), 0, s, x, res, T, hc, E);
+  return launched();
+}
+
+hipError_t rmsNormRows(hipStream_t s, const float *in, int64_t inStride,
+                       const float *gamma, int64_t gammaRows, float *out,
+                       int64_t outStride, int64_t rows, int64_t width,
+                       float eps) {
+  if (rows <= 0)
+    return hipSuccess;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(rmsNormRowsKernel, dim3(static_cast<unsigned>(rows)),
+                     dim3(kBlock), 0, s, in, inStride, gamma,
+                     gammaRows > 0 ? gammaRows : 1, out, outStride, width, eps);
+  return launched();
+}
+
+hipError_t hcLowRank(hipStream_t s, const float *x, int64_t ld, float *lo,
+                     float *injw, int64_t T, int64_t lowRank, int64_t hc,
+                     float scale) {
+  const int64_t width = lowRank + (injw ? hc : 0);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcLowRankKernel, dim3(blocksFor(T * width)), dim3(kBlock),
+                     0, s, x, ld, lo, injw, T, lowRank, hc, scale);
+  return launched();
+}
+
+hipError_t hcDownQ8_0(hipStream_t s, const float *xn, const void *w, float *lo,
+                      float *injw, int64_t T, int64_t N, int64_t K,
+                      int64_t lowRank, int64_t hc, float scale) {
+  if (T > kHcMaxTokens || K % 32 != 0)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcDownQ8_0Kernel, dim3(static_cast<unsigned>(N)),
+                     dim3(kBlock), 0, s, xn, static_cast<const uint8_t *>(w),
+                     lo, injw, T, K, lowRank, hc, scale);
+  return launched();
+}
+
+hipError_t hcUpMixQ8_0(hipStream_t s, const float *lo, const void *w,
+                       const float *xn, float *out, int64_t T, int64_t hc,
+                       int64_t E, int64_t lowRank) {
+  if (T > kHcMaxTokens || hc > 8 || lowRank % 32 != 0)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcUpMixQ8_0Kernel,
+                     dim3(static_cast<unsigned>((E + kHcUpColumns - 1) / kHcUpColumns)),
+                     dim3(kBlock), 0, s, lo, static_cast<const uint8_t *>(w), xn,
+                     out, T, hc, E, lowRank);
+  return launched();
+}
+
+hipError_t hcPreMix(hipStream_t s, const float *xn, const float *gate,
+                    float *out, int64_t T, int64_t hc, int64_t E) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcPreMixKernel, dim3(blocksFor(T * E)), dim3(kBlock), 0, s,
+                     xn, gate, out, T, hc, E);
+  return launched();
+}
+
+hipError_t hcPostMix(hipStream_t s, float *res, const float *block,
+                     const float *injw, int64_t T, int64_t hc, int64_t E) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcPostMixKernel, dim3(blocksFor(T * hc * E)),
+                     dim3(kBlock), 0, s, res, block, injw, T, hc, E);
+  return launched();
+}
+
+hipError_t denseMatmul(hipStream_t s, const float *act, const void *w,
+                       uint32_t wType, float *out, int64_t M, int64_t N,
+                       int64_t K) {
+  (void)hipGetLastError();
+  // Vectors of 8 values (4 for F32) need K whole vectors.
+  if (M <= kGemvMaxRows && K % 8 == 0) {
+    const bool perColumn = N < kGemvBlockPerColumnBelow;
+    const dim3 grid(static_cast<unsigned>(
+        perColumn ? N : (N + kGemvColumns - 1) / kGemvColumns));
+    auto launch = [&](auto *typed) {
+      using W = std::remove_const_t<std::remove_pointer_t<decltype(typed)>>;
+      if (perColumn)
+        hipLaunchKernelGGL(denseGemvColumnKernel<W>, grid, dim3(256), 0, s,
+                           act, typed, out, M, N, K);
+      else
+        hipLaunchKernelGGL(denseGemvKernel<W>, grid, dim3(256), 0, s, act,
+                           typed, out, M, N, K);
+    };
+    switch (wType) {
+    case kF32:
+      launch(static_cast<const float *>(w));
+      break;
+    case kF16:
+      launch(static_cast<const __half *>(w));
+      break;
+    case kBF16:
+      launch(static_cast<const __hip_bfloat16 *>(w));
+      break;
+    default:
+      return hipErrorInvalidValue;
+    }
+    return launched();
+  }
+  const dim3 grid(static_cast<unsigned>((N + kTile - 1) / kTile),
+                  static_cast<unsigned>((M + kTile - 1) / kTile));
+  switch (wType) {
+  case kF32:
+    hipLaunchKernelGGL(denseMatmulKernel<float>, grid, dim3(256), 0, s, act,
+                       static_cast<const float *>(w), out, M, N, K);
+    break;
+  case kF16:
+    hipLaunchKernelGGL(denseMatmulKernel<__half>, grid, dim3(256), 0, s, act,
+                       static_cast<const __half *>(w), out, M, N, K);
+    break;
+  case kBF16:
+    hipLaunchKernelGGL(denseMatmulKernel<__hip_bfloat16>, grid, dim3(256), 0, s,
+                       act, static_cast<const __hip_bfloat16 *>(w), out, M, N,
+                       K);
+    break;
+  default:
+    return hipErrorInvalidValue;
+  }
+  return launched();
+}
+
+hipError_t moeRoute(hipStream_t s, const float *logits, int32_t *ids,
+                    float *weights, int64_t T, int64_t E, int64_t k,
+                    float scale) {
+  (void)hipGetLastError();
+  // 32 lanes hold up to 16 logits each; a 64-lane wave holds twice that.
+  if (E <= 32 * kRouteMaxPerLane) {
+    hipLaunchKernelGGL(moeRouteWarpKernel, dim3(static_cast<unsigned>(T)),
+                       dim3(64), 0, s, logits, ids, weights, E, k, scale);
+    return launched();
+  }
+  hipLaunchKernelGGL(moeRouteKernel, dim3(static_cast<unsigned>(T)),
+                     dim3(kBlock), E * sizeof(float), s, logits, ids, weights,
+                     E, k, scale);
+  return launched();
+}
+
+hipError_t sharedExpertCombine(hipStream_t s, const float *cur,
+                               const float *wGate, const float *moe,
+                               const float *shared, float *out, int64_t T,
+                               int64_t E) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(sharedExpertCombineKernel, dim3(static_cast<unsigned>(T)),
+                     dim3(kBlock), 0, s, cur, wGate, moe, shared, out, E);
+  return launched();
+}
+
+hipError_t causalConvSilu(hipStream_t s, const float *x, int64_t xStride,
+                          float *state, const float *w, float *out, int64_t T,
+                          int64_t C, int64_t K, int64_t dilation) {
+  if ((K - 1) * dilation > kMaxConvState)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(causalConvSiluKernel, dim3(blocksFor(C)), dim3(kBlock), 0,
+                     s, x, xStride, state, w, out, T, C, K, dilation);
+  return launched();
+}
+
+hipError_t gdnPrepare(hipStream_t s, const float *conv, const float *ba,
+                      const float *dtBias, const float *ssmA, float *q,
+                      float *k, float *v, float *gate, float *beta, int64_t T,
+                      int64_t Hk, int64_t Hv, int64_t D, float eps) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(gdnPrepareKernel,
+                     dim3(static_cast<unsigned>(T),
+                          static_cast<unsigned>(2 * Hk + 1)),
+                     dim3(128), 0, s, conv, ba, dtBias, ssmA, q, k, v, gate,
+                     beta, Hk, Hv, D, eps);
+  return launched();
+}
+
+hipError_t gatedRmsNorm(hipStream_t s, const float *x, const float *z,
+                        int64_t zTokenStride, const float *w, float *out,
+                        int64_t T, int64_t H, int64_t D, float eps) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(gatedRmsNormKernel, dim3(static_cast<unsigned>(T * H)),
+                     dim3(128), 0, s, x, z, zTokenStride, w, out, H, D, eps);
+  return launched();
+}
+
+hipError_t headNormRope(hipStream_t s, const float *src, int64_t srcTokenStride,
+                        int64_t srcHeadStride, const float *w, void *dst,
+                        bool dstF16, bool dstAtPos, int64_t dstTokenStride,
+                        int64_t T, int64_t H, int64_t D, int64_t nRot,
+                        const int64_t *pos, float base, float eps) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(headNormRopeKernel,
+                     dim3(static_cast<unsigned>(T), static_cast<unsigned>(H)),
+                     dim3(kBlock), D * sizeof(float), s, src, srcTokenStride,
+                     srcHeadStride, w, dst, dstF16, dstAtPos, dstTokenStride, H,
+                     D, nRot, pos, base, eps);
+  return launched();
+}
+
+hipError_t causalMask(hipStream_t s, void *mask, int64_t T, int64_t cap,
+                      const int64_t *pos) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(causalMaskKernel, dim3(blocksFor(T * cap)), dim3(kBlock),
+                     0, s, static_cast<__half *>(mask), T, cap, pos);
+  return launched();
+}
+
+hipError_t sigmoidGateMul(hipStream_t s, const float *x, const float *gate,
+                          int64_t gateTokenStride, int64_t gateHeadStride,
+                          float *out, int64_t T, int64_t H, int64_t D) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(sigmoidGateMulKernel, dim3(blocksFor(T * H * D)),
+                     dim3(kBlock), 0, s, x, gate, gateTokenStride,
+                     gateHeadStride, out, T, H, D);
+  return launched();
+}
+
+hipError_t pleGate(hipStream_t s, const float *keyn, const float *queryn,
+                   const float *value, float *gated, int64_t T, int64_t hc,
+                   int64_t E) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(pleGateKernel,
+                     dim3(static_cast<unsigned>(T), static_cast<unsigned>(hc)),
+                     dim3(kBlock), 0, s, keyn, queryn, value, gated, hc, E);
+  return launched();
+}
+
+hipError_t add3(hipStream_t s, float *res, const float *a, const float *b,
+                int64_t n) {
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(add3Kernel, dim3(blocksFor(n)), dim3(kBlock), 0, s, res, a,
+                     b, n);
+  return launched();
+}
+
+} // namespace hipep::gguf::kernels

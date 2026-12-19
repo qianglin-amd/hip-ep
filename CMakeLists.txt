@@ -159,6 +159,19 @@ option(HIPDNN_EP_BUILD_GGML
   "Build the ggml-to-hip pipeline, its kernels and libhipep_backend for llama.cpp's ggml-hip (GGML_HIP_HIPEP)"
   OFF)
 
+# hipep-gguf (docs/design/gguf-runtime.md): a standalone runtime that loads a
+# GGUF model and runs it on the custom kernels directly, with no compiler and
+# no llama.cpp. It reuses the K-quant and token-major GQA kernels, which build
+# with HIPDNN_EP_BUILD_GGML.
+option(HIPDNN_EP_BUILD_GGUF_RUNTIME
+  "Build hipep-gguf, the standalone GGUF model runtime (needs HIPDNN_EP_BUILD_GGML and the real runtime)"
+  OFF)
+if(HIPDNN_EP_BUILD_GGUF_RUNTIME AND (NOT HIPDNN_EP_BUILD_GGML OR BUILD_MOCK_RUNTIME))
+  message(FATAL_ERROR
+    "HIPDNN_EP_BUILD_GGUF_RUNTIME needs HIPDNN_EP_BUILD_GGML=ON and "
+    "BUILD_MOCK_RUNTIME=OFF: it runs on the K-quant kernels of the real runtime.")
+endif()
+
 # Build rocMLIR/Triton (rocmlirTriton) in-tree as a subdirectory, reusing the
 # same LLVM/MLIR this project already resolves (see cmake/deps.cmake). When ON,
 # the in-tree LLVM is built as a superset (adds the AMDGPU target and matching
@@ -335,6 +348,11 @@ hipdnn_ep_add_external_plugins()
 if(HIPDNN_EP_BUILD_GGML)
   add_subdirectory(lib/Frontend/Ggml)
   add_subdirectory(lib/HipepBackend)
+endif()
+
+if(HIPDNN_EP_BUILD_GGUF_RUNTIME)
+  add_subdirectory(lib/GgufRuntime)
+  add_subdirectory(tools/hipep-gguf)
 endif()
 
 # Finalize static compiler plugins: generate the registrar include and link

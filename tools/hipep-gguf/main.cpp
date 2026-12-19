@@ -1,0 +1,364 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+// hipep-gguf: a GGUF model run on hip-ep's kernels by a runtime of its own.
+//
+//   hipep-gguf info     -m model.gguf
+//   hipep-gguf kld      -m model.gguf --base base.kld [--chunks N]
+//   hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3]
+//   hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32]
+//
+// `kld` reads the log-probabilities llama-perplexity wrote with
+// --kl-divergence-base and compares this runtime's against them, as
+// llama-perplexity --kl-divergence does.
+
+#include "Qwen4Engine.h"
+#include "Qwen4Model.h"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace hipep::gguf;
+
+namespace {
+
+struct Args {
+  std::string command;
+  std::map<std::string, std::string> options;
+  std::string get(const std::string &key, const std::string &fallback = "") const {
+    auto it = options.find(key);
+    return it == options.end() ? fallback : it->second;
+  }
+  int64_t getInt(const std::string &key, int64_t fallback) const {
+    auto it = options.find(key);
+    return it == options.end() ? fallback : std::stoll(it->second);
+  }
+};
+
+Args parse(int argc, char **argv) {
+  Args a;
+  if (argc > 1)
+    a.command = argv[1];
+  for (int i = 2; i < argc; ++i) {
+    std::string key = argv[i];
+    if (key.rfind("-", 0) != 0)
+      throw std::runtime_error("unexpected argument " + key);
+    while (!key.empty() && key[0] == '-')
+      key.erase(0, 1);
+    if (i + 1 < argc && std::string(argv[i + 1]).rfind("-", 0) != 0)
+      a.options[key] = argv[++i];
+    else
+      a.options[key] = "1";
+  }
+  return a;
+}
+
+void usage() {
+  std::fprintf(stderr,
+               "usage:\n"
+               "  hipep-gguf info     -m model.gguf\n"
+               "  hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]\n"
+               "  hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-c 4096]\n"
+               "  hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [-c 4096]\n");
+}
+
+double seconds(std::chrono::steady_clock::time_point since) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - since)
+      .count();
+}
+
+int32_t argmax(const float *x, int64_t n) {
+  return static_cast<int32_t>(std::max_element(x, x + n) - x);
+}
+
+EngineOptions engineOptions(const Args &a, int64_t minContext) {
+  EngineOptions o;
+  o.context = std::max(a.getInt("c", 4096), minContext);
+  o.maxBatch = a.getInt("b", 512);
+  return o;
+}
+
+int runInfo(const Qwen4Model &model) {
+  const Qwen4HParams &hp = model.hparams();
+  int64_t attention = 0;
+  for (bool r : hp.recurrent)
+    attention += r ? 0 : 1;
+  std::printf("architecture   qwen4exp\n"
+              "layers         %lld (%lld full attention, %lld gated delta rule)\n"
+              "embedding      %lld, %lld hyper-connection streams (low rank %lld)\n"
+              "attention      %lld heads, %lld KV heads, head %lld, rope %lld dims base %.0f\n"
+              "experts        %lld, %lld per token, ffn %lld, shared ffn %lld\n"
+              "delta rule     %lld q/k heads, %lld v heads, head %lld, conv %lld\n"
+              "QSA            %lld indexer heads of %lld, top %lld, pool %lld\n"
+              "PLE            layer %lld, %lld-grams, %lld heads of %lld, %lld rows\n"
+              "vocabulary     %lld\n",
+              (long long)hp.nLayer, (long long)attention,
+              (long long)(hp.nLayer - attention), (long long)hp.nEmbd,
+              (long long)hp.hc, (long long)hp.hcLowRank, (long long)hp.nHead,
+              (long long)hp.nHeadKv, (long long)hp.headDim, (long long)hp.nRot,
+              hp.ropeBase, (long long)hp.nExpert, (long long)hp.nExpertUsed,
+              (long long)hp.nFfExp, (long long)hp.nFfShexp,
+              (long long)hp.ssmGroups, (long long)hp.ssmDtRank,
+              (long long)hp.ssmState, (long long)hp.ssmConv,
+              (long long)hp.indexerHeads, (long long)hp.indexerDim,
+              (long long)hp.indexerTopK, (long long)hp.indexerKpool,
+              (long long)hp.pleLayer, (long long)hp.pleNgram,
+              (long long)hp.pleHeads, (long long)hp.pleHeadDim,
+              (long long)hp.pleRows, (long long)hp.nVocab);
+  return 0;
+}
+
+// llama-perplexity's comparison of a row of logits with a row of the base
+// file's log-probabilities (uint16 codes after a float scale and minimum).
+struct KldTotals {
+  double nll = 0, nll2 = 0, nllBase = 0, nllBase2 = 0, kld = 0, kld2 = 0;
+  double pDiff2 = 0;
+  float maxKld = 0;
+  size_t sameTop = 0, count = 0;
+};
+
+void compareRow(const float *logits, const uint16_t *base, int64_t nVocab,
+                int32_t token, KldTotals &k) {
+  float maxLogit = logits[0];
+  int64_t imax = 0;
+  for (int64_t i = 1; i < nVocab; ++i)
+    if (logits[i] > maxLogit) {
+      maxLogit = logits[i];
+      imax = i;
+    }
+  double sumExp = 0.0;
+  for (int64_t i = 0; i < nVocab; ++i)
+    sumExp += std::exp(logits[i] - maxLogit);
+  const float logSumExp = static_cast<float>(std::log(sumExp));
+  float scale, minLogProb;
+  std::memcpy(&scale, base, 4);
+  std::memcpy(&minLogProb, base + 2, 4);
+  const uint16_t *codes = base + 4;
+  const float nll = maxLogit + logSumExp - logits[token];
+  const float nllBase = -(scale * codes[token] + minLogProb);
+  const float top = maxLogit + logSumExp;
+  double sum = 0.0;
+  int64_t imaxBase = 0;
+  float maxBase = 0.0f;
+  for (int64_t i = 0; i < nVocab; ++i) {
+    const float pLogBase = scale * codes[i] + minLogProb;
+    if (i == 0 || pLogBase > maxBase) {
+      maxBase = pLogBase;
+      imaxBase = i;
+    }
+    if (pLogBase > -16.0f)
+      sum += std::exp(pLogBase) * (pLogBase - logits[i] + top);
+  }
+  k.nll += nll;
+  k.nll2 += static_cast<double>(nll) * nll;
+  k.nllBase += nllBase;
+  k.nllBase2 += static_cast<double>(nllBase) * nllBase;
+  k.kld += sum;
+  k.kld2 += sum * sum;
+  k.maxKld = std::max(k.maxKld, static_cast<float>(sum));
+  const double pDiff = std::exp(-nll) - std::exp(-nllBase);
+  k.pDiff2 += pDiff * pDiff;
+  k.sameTop += imax == imaxBase;
+  ++k.count;
+}
+
+int runKld(const Qwen4Model &model, const Args &a) {
+  std::ifstream in(a.get("base"), std::ios::binary);
+  if (!in)
+    throw std::runtime_error("cannot open --base " + a.get("base"));
+  char magic[8];
+  in.read(magic, 8);
+  if (std::strncmp(magic, "_logits_", 8) != 0)
+    throw std::runtime_error(a.get("base") + " is not a llama-perplexity base file");
+  uint32_t nCtx = 0;
+  int32_t nVocab = 0, nChunk = 0;
+  in.read(reinterpret_cast<char *>(&nCtx), 4);
+  in.read(reinterpret_cast<char *>(&nVocab), 4);
+  in.read(reinterpret_cast<char *>(&nChunk), 4);
+  if (nVocab != model.hparams().nVocab)
+    throw std::runtime_error("the base file's vocabulary differs from the model's");
+  std::vector<int32_t> tokens(static_cast<size_t>(nCtx) * nChunk);
+  in.read(reinterpret_cast<char *>(tokens.data()), tokens.size() * 4);
+  const int64_t chunks = std::min<int64_t>(a.getInt("chunks", nChunk), nChunk);
+  const int64_t first = nCtx / 2;
+  const int64_t rows = nCtx - 1 - first;
+  const int64_t nv = 2 * ((nVocab + 1) / 2) + 4;
+  std::vector<uint16_t> base(static_cast<size_t>(rows * nv));
+
+  EngineOptions o = engineOptions(a, nCtx);
+  if (!a.options.count("b"))
+    o.maxBatch = nCtx;
+  Qwen4Engine engine(model, o);
+  std::vector<float> logits;
+  KldTotals k;
+  double elapsed = 0.0;
+  std::printf("chunk        PPL      KLD     same top\n");
+  for (int64_t c = 0; c < chunks; ++c) {
+    in.read(reinterpret_cast<char *>(base.data()), base.size() * 2);
+    if (!in)
+      throw std::runtime_error("the base file ends before chunk " + std::to_string(c + 1));
+    engine.reset();
+    const auto start = std::chrono::steady_clock::now();
+    engine.decode(tokens.data() + c * nCtx, nCtx, first, logits);
+    elapsed += seconds(start);
+    for (int64_t r = 0; r < rows; ++r)
+      compareRow(logits.data() + r * nVocab, base.data() + r * nv, nVocab,
+                 tokens[c * nCtx + first + r + 1], k);
+    std::printf("%5lld %10.4f %8.5f %8.3f%%\n", (long long)(c + 1),
+                std::exp(k.nll / k.count), k.kld / k.count,
+                100.0 * k.sameTop / k.count);
+    std::fflush(stdout);
+  }
+  const double n = static_cast<double>(k.count);
+  const double meanKld = k.kld / n;
+  const double kldErr = std::sqrt(std::max(0.0, k.kld2 / n - meanKld * meanKld) / (n - 1));
+  std::printf("\nMean PPL(Q)     : %.6f\n", std::exp(k.nll / n));
+  std::printf("Mean PPL(base)  : %.6f\n", std::exp(k.nllBase / n));
+  std::printf("Mean KLD        : %.6f +/- %.6f\n", meanKld, kldErr);
+  std::printf("Maximum KLD     : %.6f\n", k.maxKld);
+  std::printf("RMS dp          : %.3f %%\n", 100.0 * std::sqrt(k.pDiff2 / n));
+  std::printf("Same top p      : %.3f %%\n", 100.0 * k.sameTop / n);
+  std::printf("Prefill         : %.1f tokens/s (%lld chunks of %u)\n",
+              chunks * nCtx / elapsed, (long long)chunks, nCtx);
+  return 0;
+}
+
+int runBench(const Qwen4Model &model, const Args &a) {
+  const int64_t p = a.getInt("p", 512), n = a.getInt("n", 128),
+                reps = a.getInt("r", 3);
+  EngineOptions o = engineOptions(a, p + n + 1);
+  if (!a.options.count("b"))
+    o.maxBatch = std::max<int64_t>(p, 1);
+  Qwen4Engine engine(model, o);
+  // Deterministic, varied token ids.
+  std::vector<int32_t> prompt(p);
+  for (int64_t i = 0; i < p; ++i)
+    prompt[i] = static_cast<int32_t>((i * 7919 + 13) % (model.hparams().nVocab - 1000) + 100);
+  std::vector<float> logits;
+  // Warm-up: one prefill and a few steps.
+  engine.decode(prompt.data(), p, p - 1, logits);
+  int32_t tok = argmax(logits.data(), model.hparams().nVocab);
+  for (int i = 0; i < 4; ++i) {
+    engine.decode(&tok, 1, 0, logits);
+    tok = argmax(logits.data(), model.hparams().nVocab);
+  }
+  const char *profile = std::getenv("HIPEP_GGUF_PROFILE");
+  if (profile && std::strcmp(profile, "0") != 0) {
+    engine.printProfile(); // drops the warm-up's totals
+    engine.reset();
+    engine.decode(prompt.data(), p, p - 1, logits);
+    std::fprintf(stderr, "\nprefill of %lld tokens:\n", (long long)p);
+    engine.printProfile();
+    tok = argmax(logits.data(), model.hparams().nVocab);
+    for (int64_t i = 0; i < n; ++i) {
+      engine.decode(&tok, 1, 0, logits);
+      tok = argmax(logits.data(), model.hparams().nVocab);
+    }
+    std::fprintf(stderr, "\n%lld decode steps:\n", (long long)n);
+    engine.printProfile();
+    return 0;
+  }
+  std::vector<double> pp, tg;
+  for (int64_t r = 0; r < reps; ++r) {
+    engine.reset();
+    auto start = std::chrono::steady_clock::now();
+    engine.decode(prompt.data(), p, p - 1, logits);
+    pp.push_back(p / seconds(start));
+    tok = argmax(logits.data(), model.hparams().nVocab);
+    start = std::chrono::steady_clock::now();
+    for (int64_t i = 0; i < n; ++i) {
+      engine.decode(&tok, 1, 0, logits);
+      tok = argmax(logits.data(), model.hparams().nVocab);
+    }
+    tg.push_back(n / seconds(start));
+  }
+  auto report = [](const char *name, std::vector<double> v) {
+    double mean = 0;
+    for (double x : v)
+      mean += x;
+    mean /= v.size();
+    double var = 0;
+    for (double x : v)
+      var += (x - mean) * (x - mean);
+    std::printf("%-8s %10.2f +/- %.2f tokens/s\n", name, mean,
+                v.size() > 1 ? std::sqrt(var / (v.size() - 1)) : 0.0);
+  };
+  std::printf("prefill of %lld, then %lld decode steps, %lld runs\n",
+              (long long)p, (long long)n, (long long)reps);
+  report("pp", pp);
+  report("tg", tg);
+  return 0;
+}
+
+int runGenerate(const Qwen4Model &model, const Args &a) {
+  std::vector<int32_t> prompt;
+  std::stringstream ss(a.get("tokens"));
+  for (std::string item; std::getline(ss, item, ',');)
+    if (!item.empty())
+      prompt.push_back(static_cast<int32_t>(std::stol(item)));
+  if (prompt.empty())
+    throw std::runtime_error("generate needs --tokens id,id,...");
+  const int64_t n = a.getInt("n", 32);
+  Qwen4Engine engine(model, engineOptions(a, prompt.size() + n + 1));
+  std::vector<float> logits;
+  auto start = std::chrono::steady_clock::now();
+  engine.decode(prompt.data(), prompt.size(), prompt.size() - 1, logits);
+  const double prefill = seconds(start);
+  int32_t tok = argmax(logits.data(), model.hparams().nVocab);
+  std::vector<int32_t> out{tok};
+  start = std::chrono::steady_clock::now();
+  for (int64_t i = 1; i < n; ++i) {
+    engine.decode(&tok, 1, 0, logits);
+    tok = argmax(logits.data(), model.hparams().nVocab);
+    out.push_back(tok);
+    if (tok == model.hparams().eos)
+      break;
+  }
+  const double decode = seconds(start);
+  for (size_t i = 0; i < out.size(); ++i)
+    std::printf("%s%d", i ? "," : "", out[i]);
+  std::printf("\n");
+  std::fprintf(stderr, "prefill %zu tokens in %.3f s, %zu tokens decoded at %.2f tokens/s\n",
+               prompt.size(), prefill, out.size() - 1,
+               out.size() > 1 ? (out.size() - 1) / decode : 0.0);
+  return 0;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    Args a = parse(argc, argv);
+    if (a.command.empty() || a.command == "help" || !a.options.count("m")) {
+      usage();
+      return a.command.empty() || a.command == "help" ? 0 : 2;
+    }
+    auto model = Qwen4Model::load(a.get("m"), /*verbose=*/true);
+    if (a.command == "info")
+      return runInfo(*model);
+    if (a.command == "kld")
+      return runKld(*model, a);
+    if (a.command == "bench")
+      return runBench(*model, a);
+    if (a.command == "generate")
+      return runGenerate(*model, a);
+    usage();
+    return 2;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "hipep-gguf: %s\n", e.what());
+    return 1;
+  }
+}
