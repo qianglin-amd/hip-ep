@@ -86,6 +86,18 @@ hipError_t causalConvSilu(hipStream_t s, const float *x, int64_t xStride,
                           float *state, const float *w, float *out, int64_t T,
                           int64_t C, int64_t K, int64_t dilation);
 
+// The same convolution with a thread per output (t, c), for T >= (K - 1) *
+// dilation (the new state is then the last inputs alone); out is F32 or F16.
+hipError_t causalConvSiluTokens(hipStream_t s, const float *x, int64_t xStride,
+                                float *state, const float *w, void *out,
+                                bool outF16, int64_t T, int64_t C, int64_t K,
+                                int64_t dilation);
+
+// The beta|alpha projections [T, 2*Hv] split into decay (alpha) and beta
+// [T, Hv], each contiguous, as hip_gated_delta_net reads them.
+hipError_t splitGates(hipStream_t s, const float *ba, float *decay, float *beta,
+                      int64_t T, int64_t Hv);
+
 // A gated delta rule's inputs from the convolved [T, 2*Hk*D + Hv*D] rows and
 // the beta|alpha projections [T, 2*Hv]: q and k [T, Hk, D] L2-normalized,
 // v [T, Hv, D], gate [T, Hv] = softplus(alpha + dtBias) * ssmA and
@@ -95,9 +107,9 @@ hipError_t gdnPrepare(hipStream_t s, const float *conv, const float *ba,
                       float *k, float *v, float *gate, float *beta, int64_t T,
                       int64_t Hk, int64_t Hv, int64_t D, float eps);
 
-// out [T, H, D] = RMSNorm(x) * w * sigmoid(z), z's tokens zTokenStride floats
-// apart (heads D apart).
-hipError_t gatedRmsNorm(hipStream_t s, const float *x, const float *z,
+// out [T, H, D] = RMSNorm(x) * w * sigmoid(z), x F32 or F16, z's tokens
+// zTokenStride floats apart (heads D apart).
+hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const float *z,
                         int64_t zTokenStride, const float *w, float *out,
                         int64_t T, int64_t H, int64_t D, float eps);
 

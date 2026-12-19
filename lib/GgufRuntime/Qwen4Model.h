@@ -100,6 +100,8 @@ struct Qwen4Layer {
 
   // Gated delta rule.
   Tensor qkvGate, conv1d, ssmDt, ssmA, betaAlpha, ssmNorm, ssmOut;
+  // log(-ssm_a): the file stores -exp(A_log), the kernel reads A_log.
+  Tensor ssmALog;
 
   // PLE.
   Tensor pleKey, pleValue, pleNormKey, pleNormQuery, pleNormConv, pleConv1d;

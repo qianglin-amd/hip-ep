@@ -78,6 +78,61 @@ void uploadShard(const uint8_t *src, uint64_t bytes, void *dst) {
   HIPEP_HIP(hipStreamDestroy(stream));
 }
 
+// The gated delta rule's value heads in the order hip_gated_delta_net pairs
+// them with q/k heads: it gives value head p the q/k head p * Hk / Hv, while
+// GGUF's weights (GGML's convention) give value head h the q/k head h % Hk.
+// New head p = i * r + j (r = Hv / Hk) is old head j * Hk + i; both read q/k
+// head i.
+int64_t valueHeadSource(int64_t p, int64_t Hk, int64_t Hv) {
+  const int64_t r = Hv / Hk;
+  return (p % r) * Hk + p / r;
+}
+
+// Rows [first, first + heads * headRows) of a row-major tensor of `rowBytes`
+// rows, reordered head by head: new head p holds old head source(p).
+void permuteRowHeads(const Tensor &t, uint64_t rowBytes, int64_t first,
+                     int64_t heads, int64_t headRows, int64_t Hk, int64_t Hv) {
+  const uint64_t headBytes = static_cast<uint64_t>(headRows) * rowBytes;
+  uint8_t *base = static_cast<uint8_t *>(const_cast<void *>(t.data)) +
+                  static_cast<uint64_t>(first) * rowBytes;
+  std::vector<uint8_t> old(heads * headBytes), out(heads * headBytes);
+  HIPEP_HIP(hipMemcpy(old.data(), base, old.size(), hipMemcpyDeviceToHost));
+  for (int64_t p = 0; p < heads; ++p)
+    std::memcpy(out.data() + p * headBytes,
+                old.data() + valueHeadSource(p, Hk, Hv) * headBytes, headBytes);
+  HIPEP_HIP(hipMemcpy(base, out.data(), out.size(), hipMemcpyHostToDevice));
+}
+
+// Each row's input features reordered head by head (heads of headWidth
+// values, whole blocks of the row's type).
+void permuteColumnHeads(const Tensor &t, int64_t heads, int64_t headWidth,
+                        int64_t Hk, int64_t Hv) {
+  const TypeTraits *traits = typeTraits(t.type);
+  if (headWidth % traits->blockElements != 0 || heads * headWidth != t.ne[0])
+    throw std::runtime_error("ssm_out's blocks do not split at value heads");
+  const uint64_t headBytes =
+      static_cast<uint64_t>(headWidth / traits->blockElements) * traits->blockBytes;
+  const uint64_t rowBytes = heads * headBytes;
+  const int64_t rows = t.ne[1];
+  std::vector<uint8_t> data(rows * rowBytes), row(rowBytes);
+  uint8_t *base = static_cast<uint8_t *>(const_cast<void *>(t.data));
+  HIPEP_HIP(hipMemcpy(data.data(), base, data.size(), hipMemcpyDeviceToHost));
+  for (int64_t n = 0; n < rows; ++n) {
+    uint8_t *r = data.data() + n * rowBytes;
+    for (int64_t p = 0; p < heads; ++p)
+      std::memcpy(row.data() + p * headBytes,
+                  r + valueHeadSource(p, Hk, Hv) * headBytes, headBytes);
+    std::memcpy(r, row.data(), rowBytes);
+  }
+  HIPEP_HIP(hipMemcpy(base, data.data(), data.size(), hipMemcpyHostToDevice));
+}
+
+uint64_t rowBytesOf(const Tensor &t) {
+  const TypeTraits *traits = typeTraits(t.type);
+  return static_cast<uint64_t>(t.ne[0] / traits->blockElements) *
+         traits->blockBytes;
+}
+
 } // namespace
 
 Qwen4Model::~Qwen4Model() {
@@ -274,6 +329,39 @@ std::unique_ptr<Qwen4Model> Qwen4Model::load(const std::string &path,
     L.gateShexp = b("ffn_gate_shexp.weight");
     L.upShexp = b("ffn_up_shexp.weight");
     L.downShexp = b("ffn_down_shexp.weight");
+
+    if (L.recurrent) {
+      if (L.ssmA.type != kF32)
+        throw std::runtime_error("ssm_a must be F32");
+      const int64_t n = L.ssmA.ne[0];
+      std::vector<float> a(n);
+      HIPEP_HIP(hipMemcpy(a.data(), L.ssmA.data, n * 4, hipMemcpyDeviceToHost));
+      for (float &v : a)
+        v = std::log(-v);
+      void *mem = nullptr;
+      HIPEP_HIP(hipMalloc(&mem, n * 4));
+      HIPEP_HIP(hipMemcpy(mem, a.data(), n * 4, hipMemcpyHostToDevice));
+      model->converted_.push_back(mem);
+      L.ssmALog = L.ssmA;
+      L.ssmALog.data = mem;
+
+      // Value heads into hip_gated_delta_net's pairing (valueHeadSource),
+      // everywhere a value head's rows or columns are.
+      const int64_t Hk = hp.ssmGroups, Hv = hp.ssmDtRank, D = hp.ssmState;
+      const int64_t qkWidth = 2 * Hk * D, convChannels = qkWidth + Hv * D;
+      if (Hv % Hk != 0)
+        throw std::runtime_error("value heads must be a multiple of q/k heads");
+      const uint64_t qkvRow = rowBytesOf(L.qkvGate);
+      permuteRowHeads(L.qkvGate, qkvRow, qkWidth, Hv, D, Hk, Hv);      // v
+      permuteRowHeads(L.qkvGate, qkvRow, convChannels, Hv, D, Hk, Hv); // z
+      permuteRowHeads(L.conv1d, rowBytesOf(L.conv1d), qkWidth, Hv, D, Hk, Hv);
+      const uint64_t baRow = rowBytesOf(L.betaAlpha);
+      permuteRowHeads(L.betaAlpha, baRow, 0, Hv, 1, Hk, Hv);  // beta
+      permuteRowHeads(L.betaAlpha, baRow, Hv, Hv, 1, Hk, Hv); // alpha
+      permuteRowHeads(L.ssmDt, 4, 0, Hv, 1, Hk, Hv);
+      permuteRowHeads(L.ssmALog, 4, 0, Hv, 1, Hk, Hv);
+      permuteColumnHeads(L.ssmOut, Hv, D, Hk, Hv);
+    }
 
     // The convolution kernels run in F32: a narrower file type is widened once.
     for (Tensor *t : {&L.conv1d, &L.pleConv1d}) {

@@ -132,11 +132,29 @@ private:
   float *qkvz_ = nullptr, *ba_ = nullptr, *conv_ = nullptr, *q_ = nullptr,
         *k_ = nullptr, *v_ = nullptr, *g_ = nullptr, *beta_ = nullptr,
         *gdnOut_ = nullptr, *y_ = nullptr;
+  // The chunked rule (many tokens) reads F16 rows and writes F16 output.
+  void *conv16_ = nullptr, *gdnOut16_ = nullptr;
+  float *decay_ = nullptr, *betaRaw_ = nullptr;
   float *qfull_ = nullptr, *kraw_ = nullptr, *vraw_ = nullptr,
         *qrot_ = nullptr, *attnOut_ = nullptr;
   void *mask_ = nullptr;
   void *attnScratch_ = nullptr;
   size_t attnScratchBytes_ = 0;
+
+  // QSA (Qsa.h): kept whenever the context can pass the indexer's budget.
+  bool qsa_ = false;
+  int64_t qsaBudget_ = 0;     // pools a token attends to
+  int64_t qsaPools_ = 0;      // pools the context holds
+  int64_t qsaWords_ = 0;      // 32-bit words of a token's selection
+  int64_t qsaTile_ = 256;     // tokens a compact cache serves
+  std::vector<float *> idxRaw_, idxPooled_; // per attention layer
+  float *idxNew_ = nullptr, *idxQ_ = nullptr, *idxQRot_ = nullptr,
+        *qsaScores_ = nullptr;
+  uint32_t *qsaSel_ = nullptr;
+  int32_t *qsaUnion_ = nullptr, *qsaCells_ = nullptr;
+  int64_t *qsaLastRow_ = nullptr;
+  void *qsaK_ = nullptr, *qsaV_ = nullptr, *qsaMask_ = nullptr;
+  void indexer(const Qwen4Layer &L, int64_t slot, int64_t T, bool select);
   float *routerLogits_ = nullptr, *routeWeights_ = nullptr, *expertHidden_ = nullptr,
         *moeOut_ = nullptr, *shGate_ = nullptr, *shUp_ = nullptr,
         *shDown_ = nullptr;
