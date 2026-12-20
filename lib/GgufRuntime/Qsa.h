@@ -42,7 +42,7 @@ hipError_t scorePools(hipStream_t s, const float *q, const float *pooled,
                       int64_t H, int64_t D, int64_t kpool, int64_t maxPools);
 
 // Token t's selected pools as bits of sel [T, words]: its `budget` highest
-// scores among its nv visible pools, or all of them.
+// scores among its nv visible pools, ties to the lower pool, or all of them.
 hipError_t selectPools(hipStream_t s, const float *scores, int64_t ld,
                        uint32_t *sel, int64_t words, const int64_t *pos,
                        int64_t T, int64_t kpool, int64_t budget);

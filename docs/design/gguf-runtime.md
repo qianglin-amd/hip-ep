@@ -89,12 +89,14 @@ projections of a token mixer share is quantized to Q8_1 once.
 Full attention follows Qwen4's sparse selection (QSA, `Qsa.h`): the raw
 indexer keys and the pooled keys of complete pools are kept per layer, each
 token scores its visible pools, a radix select keeps the budget's best as a
-bitmap, and a WMMA kernel attends over the union of two consecutive tokens'
-selections and tails, masked per token, reading the caches in place. A
-micro-batch whose tokens see at most the budget's pools runs the dense
-kernel, which computes the same. The gated delta rule runs on
-`hip_gated_delta_net` (chunked over F16 rows for many tokens); its value
-heads are reordered at load into that kernel's q/k pairing.
+bitmap (equal scores from the lowest pool up, so that the selection repeats
+from run to run: scores of exactly zero tie often), and a WMMA kernel attends
+over the union of two consecutive tokens' selections and tails, masked per
+token, reading the caches in place. A micro-batch whose tokens see at most
+the budget's pools runs the dense kernel, which computes the same. The gated
+delta rule runs on `hip_gated_delta_net` (chunked over F16 rows for many
+tokens); its value heads are reordered at load into that kernel's q/k
+pairing.
 
 ### Routed experts of many tokens
 

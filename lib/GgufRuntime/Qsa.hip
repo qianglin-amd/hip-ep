@@ -134,18 +134,24 @@ __global__ void scorePoolsKernel(const float *q, const float *pooled,
 }
 
 // Block t: the budget highest of nv non-negative scores by an 8-bit radix
-// select on their bits (non-negative floats order as their bits).
+// select on their bits (non-negative floats order as their bits). Scores at
+// the threshold are taken from the lowest pool up: a score of exactly zero
+// (every head's product negative) ties often, and the selection must not
+// depend on the order the threads run in.
 __global__ void selectPoolsKernel(const float *scores, int64_t ld,
                                   uint32_t *sel, int64_t words,
                                   const int64_t *pos, int64_t kpool,
                                   int64_t budget) {
-  extern __shared__ uint32_t bits[]; // [words]
+  extern __shared__ uint32_t bits[]; // [words], then tied [words]
+  uint32_t *tied = bits + words;
   __shared__ uint32_t hist[256];
-  __shared__ uint32_t chosen, need, ties;
+  __shared__ uint32_t chosen, need;
   const int64_t t = blockIdx.x;
   const int64_t nv = (*pos + t + 1) / kpool;
-  for (int64_t i = threadIdx.x; i < words; i += blockDim.x)
+  for (int64_t i = threadIdx.x; i < words; i += blockDim.x) {
     bits[i] = 0;
+    tied[i] = 0;
+  }
   __syncthreads();
   const float *row = scores + t * ld;
   if (nv <= budget) {
@@ -180,16 +186,31 @@ __global__ void selectPoolsKernel(const float *scores, int64_t ld,
       prefix |= chosen << shift;
       prefixMask |= 255u << shift;
     }
-    if (threadIdx.x == 0)
-      ties = 0;
-    __syncthreads();
     for (int64_t j = threadIdx.x; j < nv; j += blockDim.x) {
       const uint32_t b = __float_as_uint(row[j]);
-      bool take = b > prefix;
-      if (b == prefix)
-        take = atomicAdd(&ties, 1u) < need;
-      if (take)
+      if (b > prefix)
         atomicOr(&bits[j / 32], 1u << (j % 32));
+      else if (b == prefix)
+        atomicOr(&tied[j / 32], 1u << (j % 32));
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint32_t room = need;
+      for (int64_t w = 0; w < words && room > 0; ++w) {
+        uint32_t ties = tied[w];
+        const uint32_t count = __popc(ties);
+        if (count > room) {
+          uint32_t lowest = 0;
+          for (; room > 0; --room) {
+            lowest |= ties & (0u - ties);
+            ties &= ties - 1u;
+          }
+          ties = lowest;
+        } else {
+          room -= count;
+        }
+        bits[w] |= ties;
+      }
     }
   }
   __syncthreads();
@@ -1006,8 +1027,8 @@ hipError_t selectPools(hipStream_t s, const float *scores, int64_t ld,
                        int64_t T, int64_t kpool, int64_t budget) {
   (void)hipGetLastError();
   hipLaunchKernelGGL(selectPoolsKernel, dim3(static_cast<unsigned>(T)),
-                     dim3(256), words * sizeof(uint32_t), s, scores, ld, sel,
-                     words, pos, kpool, budget);
+                     dim3(256), 2 * words * sizeof(uint32_t), s, scores, ld,
+                     sel, words, pos, kpool, budget);
   return hipGetLastError();
 }
 
