@@ -16,6 +16,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -61,6 +62,7 @@ private:
     Qwen4Engine &engine;
     const char *name;
     hipEvent_t start = nullptr;
+    std::chrono::steady_clock::time_point began;
   };
   struct ProfileEntry {
     int64_t calls = 0;
@@ -69,6 +71,7 @@ private:
   struct ProfileMark {
     const char *name;
     hipEvent_t start, end;
+    double hostMs; // profileSync_: timed on the host, no events
   };
   hipEvent_t profileEvent();
 
@@ -77,13 +80,36 @@ private:
   // The device work of a micro-batch whose inputs are staged: layers, then
   // the logits of rows logitsFrom.. when logitsFrom < T. With `oneToken` it is
   // the one-token step a graph captures: nothing in it depends on the
-  // position but device memory.
-  void run(int64_t T, int64_t logitsFrom, bool oneToken);
-  // A hyper-connection mixer; `normed`: xn_ already holds res's grouped norm
-  // (a fused post-mix wrote it).
+  // position but device memory. The logits are copied to logitsHost when it
+  // is not null, and are left in logits_ (a step of up to logitRows_ rows)
+  // otherwise.
+  void run(int64_t T, int64_t logitsFrom, bool oneToken, float *logitsHost);
+  // Whether a mixer of T tokens takes Dense.h's products, its normed streams
+  // binary16 (xn16_).
+  bool halfMixer(const Tensor &downInject, const Tensor &up, int64_t T) const;
+  // Rows t0..t0 + n of a halfMixer, whose normed streams are rows xnRow.. of
+  // xn16_: out and cur16_ rows t0.., injw rows t0.. when not null.
+  void halfMixRows(const Tensor &downInject, const Tensor &up, int64_t xnRow,
+                   int64_t t0, int64_t n, float *out, float *injw);
+  // A hyper-connection mixer; `normed`: the streams' grouped norm is already
+  // held (a fused post-mix wrote it).
   void hcMix(const float *res, const Tensor &norm, const Tensor &downInject,
              const Tensor &up, float *out, float *injw, int64_t T,
              bool normed = false);
+  // The post-mix of the block just computed (res_ += blk_ * injw_) and the
+  // mixer after it (into cur_ and injw_), which reads the new streams' norm.
+  void mixAfterBlock(const Tensor &norm, const Tensor &downInject,
+                     const Tensor &up, int64_t T);
+  // out [T, N] = act * w^T. `act16`, when not null, is act as binary16:
+  // Dense.h's product takes it where it reads the weight. Otherwise
+  // Ops::matmul, `q8` as there.
+  void product(const float *act, const void *act16, const void *q8,
+               const Tensor &w, float *out, int64_t T);
+  // cur16_ where it holds cur_, or null.
+  const void *curHalf() const { return curHalf_ ? cur16_ : nullptr; }
+  // Whether the rows a product of T tokens by `w` reads are written as
+  // binary16 for Dense.h's product.
+  bool halfRows(const Tensor &w, int64_t T) const;
   void ple(const Qwen4Layer &L, int64_t T);
   const void *quantizeCur(int64_t T);
   void gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T);
@@ -101,6 +127,10 @@ private:
   std::vector<int32_t> history_;
   bool qsaWarned_ = false;
   bool profile_ = false;
+  // HIPEP_GGUF_PROFILE=2: the stream is synchronized at each stage's ends and
+  // the stage timed on the host. Stream events are stamped as batches of
+  // commands complete, which can move time between neighbouring stages.
+  bool profileSync_ = false;
   std::vector<ProfileMark> profileMarks_;
   std::vector<hipEvent_t> profileEvents_; // all created
   size_t profileEventsUsed_ = 0;
@@ -153,14 +183,19 @@ private:
   int64_t qsaBudget_ = 0;     // pools a token attends to
   int64_t qsaPools_ = 0;      // pools the context holds
   int64_t qsaWords_ = 0;      // 32-bit words of a token's selection
-  int64_t qsaTile_ = 256;     // tokens a compact cache serves
-  std::vector<float *> idxRaw_, idxPooled_; // per attention layer
-  float *idxNew_ = nullptr, *idxQ_ = nullptr, *idxQRot_ = nullptr,
-        *qsaScores_ = nullptr;
+  // Per attention layer: the raw indexer keys and the pooled ones (binary16).
+  std::vector<float *> idxRaw_;
+  std::vector<void *> idxPooled_;
+  // The values again, pool-major (qsa::poolValues), where the sparse kernel
+  // reads them so.
+  std::vector<void *> vPool_;
+  int64_t valuePoolHalves() const { // whole pools over the context
+    const int64_t kpool = hp_.indexerKpool;
+    return (capacity_ + kpool - 1) / kpool * kpool * hp_.nHeadKv * hp_.headDim;
+  }
+  float *idxNew_ = nullptr, *idxQ_ = nullptr, *qsaScores_ = nullptr;
+  void *idxQRot_ = nullptr; // the indexer's queries, binary16
   uint32_t *qsaSel_ = nullptr;
-  int32_t *qsaUnion_ = nullptr, *qsaCells_ = nullptr;
-  int64_t *qsaLastRow_ = nullptr;
-  void *qsaK_ = nullptr, *qsaV_ = nullptr, *qsaMask_ = nullptr;
   void indexer(const Qwen4Layer &L, int64_t slot, int64_t T, bool select);
   float *routerLogits_ = nullptr, *routeWeights_ = nullptr, *expertHidden_ = nullptr,
         *moeOut_ = nullptr, *shGate_ = nullptr, *shUp_ = nullptr,
@@ -174,10 +209,20 @@ private:
   // cut into records.
   void *cur16_ = nullptr, *expertHidden16_ = nullptr,
        *moeProjected16_ = nullptr;
+  // A halfMixer's normed streams, low-rank rows and the low-rank product's
+  // scratch, and whether cur16_ holds cur_ (the last mixer left its mix in
+  // both).
+  void *xn16_ = nullptr, *lo16_ = nullptr;
+  float *hcPart_ = nullptr;
+  bool curHalf_ = false;
+  // Binary16 rows Dense.h's products read: the attention's or the delta
+  // rule's gated output, the shared expert's hidden rows, PLE's embeddings.
+  void *y16_ = nullptr, *sh16_ = nullptr, *pleEmb16_ = nullptr;
   int32_t *moeRows_ = nullptr, *moeCounts_ = nullptr, *moeRecords_ = nullptr;
   float *pleEmb_ = nullptr, *pleKey_ = nullptr, *pleValue_ = nullptr,
         *pleQuery_ = nullptr, *pleGated_ = nullptr, *pleConv_ = nullptr;
-  float *logits_ = nullptr;
+  float *logits_ = nullptr; // [logitRows_, nVocab]
+  int64_t logitRows_ = 1;
 };
 
 } // namespace hipep::gguf

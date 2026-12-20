@@ -113,11 +113,12 @@ hipError_t gdnPrepare(hipStream_t s, const float *conv, const float *ba,
                       float *k, float *v, float *gate, float *beta, int64_t T,
                       int64_t Hk, int64_t Hv, int64_t D, float eps);
 
-// out [T, H, D] = RMSNorm(x) * w * sigmoid(z), x F32 or F16, z's tokens
-// zTokenStride floats apart (heads D apart).
+// out [T, H, D] = RMSNorm(x) * w * sigmoid(z), x and out F32 or F16, z's
+// tokens zTokenStride floats apart (heads D apart).
 hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const float *z,
-                        int64_t zTokenStride, const float *w, float *out,
-                        int64_t T, int64_t H, int64_t D, float eps);
+                        int64_t zTokenStride, const float *w, void *out,
+                        bool outF16, int64_t T, int64_t H, int64_t D,
+                        float eps);
 
 // Heads of D values (token t, head h at src + t * srcTokenStride +
 // h * srcHeadStride), each RMS-normed with w [D] when w is not null, then its
@@ -136,11 +137,12 @@ hipError_t headNormRope(hipStream_t s, const float *src, int64_t srcTokenStride,
 hipError_t causalMask(hipStream_t s, void *mask, int64_t T, int64_t cap,
                       const int64_t *pos);
 
-// out [T, H*D] = x [T, H, D] * sigmoid(gate), the gate of token t, head h at
-// gate + t * gateTokenStride + h * gateHeadStride.
+// out [T, H*D] (F32 or F16) = x [T, H, D] * sigmoid(gate), the gate of token
+// t, head h at gate + t * gateTokenStride + h * gateHeadStride.
 hipError_t sigmoidGateMul(hipStream_t s, const float *x, const float *gate,
                           int64_t gateTokenStride, int64_t gateHeadStride,
-                          float *out, int64_t T, int64_t H, int64_t D);
+                          void *out, bool outF16, int64_t T, int64_t H,
+                          int64_t D);
 
 // PLE's gate: per token and stream, g = sigmoid(sgn(d) * sqrt(max(|d|, 1e-6)))
 // of d = (keyn . queryn) / sqrt(E); gated [T, hc, E] = value [T, E] * g.

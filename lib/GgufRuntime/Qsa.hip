@@ -18,6 +18,15 @@ namespace hipep::gguf::qsa {
 
 namespace {
 
+// The WMMA kernels' types. gfx11 wave32 layouts: lane `col` of operand A
+// holds 16 K values of row col, of operand B 16 K values of column col (both
+// halves of the wave alike), and element i of the result in lane (col, half)
+// is row 2 i + half by column col.
+using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+using Float8 = float __attribute__((ext_vector_type(8)));
+using Word4 = uint32_t __attribute__((ext_vector_type(4)));
+
 __device__ inline float warpSum(float v) {
   for (int offset = warpSize / 2; offset > 0; offset /= 2)
     v += __shfl_xor(v, offset);
@@ -42,7 +51,7 @@ __device__ inline float blockSum(float v, float *scratch) {
 int64_t ceilDiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
 // Block j - first new pool: one pool, a thread a value (blockDim.x >= D).
-__global__ void updatePoolsKernel(const float *raw, float *pooled,
+__global__ void updatePoolsKernel(const float *raw, __half *pooled,
                                   const float *w, const int64_t *pos, int64_t T,
                                   int64_t kpool, int64_t D, int64_t nRot,
                                   float base, float eps) {
@@ -81,7 +90,7 @@ __global__ void updatePoolsKernel(const float *raw, float *pooled,
     const float x0 = vals[i], x1 = vals[i + half];
     y = d < half ? x0 * c - x1 * sn : x0 * sn + x1 * c;
   }
-  pooled[j * D + d] = y;
+  pooled[j * D + d] = __float2half(y);
 }
 
 constexpr int kScoreTokens = 8;
@@ -89,7 +98,7 @@ constexpr int kScorePools = 64;
 
 // Block (pool tile x, token tile y); D values a head, H heads.
 template <int D>
-__global__ void scorePoolsKernel(const float *q, const float *pooled,
+__global__ void scorePoolsKernel(const __half *q, const __half *pooled,
                                  float *scores, int64_t ld, const int64_t *pos,
                                  int64_t T, int64_t H, int64_t kpool) {
   extern __shared__ float smem[];
@@ -104,11 +113,12 @@ __global__ void scorePoolsKernel(const float *q, const float *pooled,
     return;
   for (int64_t i = threadIdx.x; i < kScoreTokens * H * D; i += blockDim.x) {
     const int64_t tt = i / (H * D);
-    qs[i] = t0 + tt < T ? q[(t0 + tt) * H * D + i % (H * D)] : 0.0f;
+    qs[i] = t0 + tt < T ? __half2float(q[(t0 + tt) * H * D + i % (H * D)]) : 0.0f;
   }
   for (int64_t i = threadIdx.x; i < kScorePools * D; i += blockDim.x) {
     const int64_t jj = i / D;
-    ps[jj * (D + 1) + i % D] = j0 + jj < nvMax ? pooled[(j0 + jj) * D + i % D] : 0.0f;
+    ps[jj * (D + 1) + i % D] =
+        j0 + jj < nvMax ? __half2float(pooled[(j0 + jj) * D + i % D]) : 0.0f;
   }
   __syncthreads();
   const float scale = rsqrtf(static_cast<float>(D));
@@ -131,6 +141,82 @@ __global__ void scorePoolsKernel(const float *q, const float *pooled,
     }
     scores[t * ld + j] = total * scale;
   }
+}
+
+// The WMMA scores: a workgroup of one wave takes eight consecutive tokens -
+// two 16-row tiles of (token, head) rows, held in registers as operand A -
+// over a segment of the pools, sixteen a step, read in place as operand B.
+// Lane (col, half) then holds pool col against rows 2 i + half, a token's
+// four heads two elements in each half of the wave.
+constexpr int kScoreSegment = 1024; // pools a workgroup scores
+constexpr int kScoreStep = 16;
+
+__global__ void __launch_bounds__(32)
+    scorePoolsWmmaKernel(const __half *q, const __half *pooled, float *scores,
+                         int64_t ld, const int64_t *pos, int64_t T,
+                         int64_t kpool) {
+#if !defined(__HIP_DEVICE_COMPILE__) || (HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12)
+  constexpr int D = 128, H = 4, TILES = 2, CHUNKS = D / 16;
+  const int col = threadIdx.x % 16, half = threadIdx.x / 16;
+  const int64_t pos0 = *pos;
+  const int64_t t0 = static_cast<int64_t>(blockIdx.y) * (TILES * 4);
+  const int64_t j0 = static_cast<int64_t>(blockIdx.x) * kScoreSegment;
+  const int64_t tLast = min(t0 + TILES * 4, T) - 1;
+  const int64_t jEnd = min((pos0 + tLast + 1) / kpool, j0 + kScoreSegment);
+  if (j0 >= jEnd)
+    return;
+  Half16 qa[TILES][CHUNKS];
+#pragma unroll
+  for (int m = 0; m < TILES; ++m) {
+    const int64_t t = t0 + 4 * m + col / H;
+    const __half *qr = q + (t * H + col % H) * D;
+#pragma unroll
+    for (int kk = 0; kk < CHUNKS; ++kk)
+      qa[m][kk] = t < T ? *reinterpret_cast<const Half16 *>(qr + kk * 16)
+                        : Half16{};
+  }
+  // The tokens this lane stores: two of each tile's four.
+  int64_t nv[TILES][2];
+  float *row[TILES][2];
+#pragma unroll
+  for (int m = 0; m < TILES; ++m)
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const int64_t t = t0 + 4 * m + 2 * half + e;
+      nv[m][e] = t < T ? (pos0 + t + 1) / kpool : 0;
+      row[m][e] = scores + t * ld + col;
+    }
+  const float scale = rsqrtf(static_cast<float>(D));
+  for (int64_t j = j0; j < jEnd; j += kScoreStep) {
+    const __half *pr = pooled + (j + col) * D;
+    Float8 s[TILES];
+#pragma unroll
+    for (int m = 0; m < TILES; ++m)
+      s[m] = Float8{};
+#pragma unroll
+    for (int kk = 0; kk < CHUNKS; ++kk) {
+      const Half16 pb = *reinterpret_cast<const Half16 *>(pr + kk * 16);
+#pragma unroll
+      for (int m = 0; m < TILES; ++m)
+        s[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[m][kk], pb, s[m]);
+    }
+#pragma unroll
+    for (int m = 0; m < TILES; ++m) {
+      float total[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        total[k] = fmaxf(s[m][2 * k], 0.0f) + fmaxf(s[m][2 * k + 1], 0.0f);
+        total[k] += __shfl_xor(total[k], 16);
+      }
+#pragma unroll
+      for (int e = 0; e < 2; ++e)
+        if (j + col < nv[m][e])
+          row[m][e][j] = (half ? total[2 + e] : total[e]) * scale;
+    }
+  }
+#else
+  __builtin_trap(); // launched only where useWmma() holds
+#endif
 }
 
 // Block t: the budget highest of nv non-negative scores by an 8-bit radix
@@ -216,89 +302,6 @@ __global__ void selectPoolsKernel(const float *scores, int64_t ld,
   __syncthreads();
   for (int64_t i = threadIdx.x; i < words; i += blockDim.x)
     sel[t * words + i] = bits[i];
-}
-
-// One block: the tile's union of pools, compacted in ascending order.
-__global__ void unionPoolsKernel(const uint32_t *sel, int64_t words,
-                                 const int64_t *pos, int64_t first,
-                                 int64_t count, int64_t kpool, int32_t *pools,
-                                 int64_t *lastRow) {
-  __shared__ int32_t partial[1024];
-  const int64_t rFirst = *pos + first;
-  const int64_t rLast = rFirst + count - 1;
-  const int64_t tailFrom = rFirst / kpool;
-  const int64_t P = rLast / kpool + 1; // pools up to the one rLast is in
-  const int64_t per = (P + blockDim.x - 1) / blockDim.x;
-  const int64_t p0 = threadIdx.x * per;
-  int32_t n = 0;
-  for (int64_t p = p0; p < min(p0 + per, P); ++p) {
-    bool in = p >= tailFrom;
-    for (int64_t tt = 0; tt < count && !in; ++tt)
-      in = (sel[(first + tt) * words + p / 32] >> (p % 32)) & 1u;
-    n += in;
-  }
-  partial[threadIdx.x] = n;
-  __syncthreads();
-  // Inclusive scan (Hillis-Steele) over the threads' counts.
-  for (int offset = 1; offset < static_cast<int>(blockDim.x); offset *= 2) {
-    const int32_t v = threadIdx.x >= offset ? partial[threadIdx.x - offset] : 0;
-    __syncthreads();
-    partial[threadIdx.x] += v;
-    __syncthreads();
-  }
-  int32_t at = partial[threadIdx.x] - n;
-  for (int64_t p = p0; p < min(p0 + per, P); ++p) {
-    bool in = p >= tailFrom;
-    for (int64_t tt = 0; tt < count && !in; ++tt)
-      in = (sel[(first + tt) * words + p / 32] >> (p % 32)) & 1u;
-    if (in)
-      pools[at++] = static_cast<int32_t>(p);
-  }
-  if (threadIdx.x == blockDim.x - 1)
-    *lastRow = static_cast<int64_t>(partial[threadIdx.x]) * kpool - 1;
-}
-
-// Rows u < (lastRow + 1): the u-th cell of the union, its keys and values.
-__global__ void gatherCellsKernel(const int32_t *pools, int32_t *cells,
-                                  const uint4 *kCache, const uint4 *vCache,
-                                  uint4 *kc, uint4 *vc, int64_t rowVecs,
-                                  const int64_t *lastRow, int64_t kpool) {
-  const int64_t rows = *lastRow + 1;
-  for (int64_t u = blockIdx.x; u < rows; u += gridDim.x) {
-    const int64_t cell = static_cast<int64_t>(pools[u / kpool]) * kpool + u % kpool;
-    if (threadIdx.x == 0)
-      cells[u] = static_cast<int32_t>(cell);
-    for (int64_t i = threadIdx.x; i < rowVecs; i += blockDim.x) {
-      kc[u * rowVecs + i] = kCache[cell * rowVecs + i];
-      vc[u * rowVecs + i] = vCache[cell * rowVecs + i];
-    }
-  }
-}
-
-// Block (tt, column chunk): token tt's mask row over the compact cache, the
-// columns past the union masked up to the next key tile.
-__global__ void tileMaskKernel(const uint32_t *sel, int64_t words,
-                               const int64_t *pos, int64_t first,
-                               int64_t kpool, int64_t budget,
-                               const int32_t *cells, const int64_t *lastRow,
-                               __half *mask, int64_t cap) {
-  const int64_t tt = blockIdx.y;
-  const int64_t r = *pos + first + tt;
-  const int64_t nv = (r + 1) / kpool;
-  const bool all = nv <= budget;
-  const int64_t rows = *lastRow + 1;
-  const int64_t width = min(cap, (rows + 255) / 256 * 256);
-  const uint32_t *bits = sel + (first + tt) * words;
-  for (int64_t u = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       u < width; u += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    bool keep = false;
-    if (u < rows) {
-      const int64_t c = cells[u];
-      const int64_t p = c / kpool;
-      keep = c <= r && (p >= nv || all || ((bits[p / 32] >> (p % 32)) & 1u));
-    }
-    mask[tt * cap + u] = keep ? __float2half(0.0f) : __float2half(-INFINITY);
-  }
 }
 
 // The sparse attention kernel: 64 query rows (TT tokens x R query heads of one
@@ -455,46 +458,80 @@ __global__ void __launch_bounds__(kAttendThreads)
     o[i] = acc[i] * inv;
 }
 
-// The WMMA kernel (gfx11 wave32 layouts): a workgroup of 4 waves takes two
-// consecutive tokens' R = 8 query heads of one KV head - one 16-row M tile -
-// over the union of the two tokens' selections (at most 2 * budget pools plus
-// the tails'), masked per token. Per chunk of 16 keys each wave multiplies 64
-// of the D values (S partials summed in LDS), every wave keeps the softmax,
-// and each multiplies P by its 64 columns of V (staged transposed in LDS).
-constexpr int kWmmaMaxList = 1040;
+// Pools a pair of tokens may list, in whole steps of four: both selections
+// and the two pools their tails can be in.
+constexpr int kPairList = 1040;
+constexpr int kPairBudget = (kPairList - 2) / 2;
 
-using Half16 = _Float16 __attribute__((ext_vector_type(16)));
-using Float8 = float __attribute__((ext_vector_type(8)));
+// Block (pool - the step's first pool, g): the pool's values of KV head g in
+// the order operand B reads them,
+// vPool[pool][g][col][n][key] = V[cell 4 pool + key][g][16 n + col]:
+// 16 keys of a value column are four pools' 8-byte groups, and what a lane
+// reads of a pool is contiguous.
+__global__ void poolValuesKernel(const __half *vCache, __half *vPool,
+                                 const int64_t *pos, int64_t T, int64_t cells,
+                                 int64_t G) {
+  constexpr int D = 256, KPOOL = 4;
+  const int64_t pos0 = *pos;
+  const int64_t pool = pos0 / KPOOL + blockIdx.x;
+  if (pool > (pos0 + T - 1) / KPOOL)
+    return;
+  const int64_t g = blockIdx.y;
+  const int d = threadIdx.x, col = d % 16, n = d / 16;
+  __half *dst = vPool + (pool * G + g) * (D * KPOOL) + col * 64 + n * 4;
+#pragma unroll
+  for (int key = 0; key < KPOOL; ++key) {
+    const int64_t cell = pool * KPOOL + key;
+    dst[key] = cell < cells ? vCache[(cell * G + g) * D + d] : __float2half(0.0f);
+  }
+}
 
-__global__ void __launch_bounds__(128)
-    attendWmmaKernelEntry(const float *q, const __half *kCache,
-                          const __half *vCache, const uint32_t *sel,
-                          int64_t words, const int64_t *pos, int64_t T,
-                          int64_t H, int64_t G, float scale, float *out) {
+__device__ __forceinline__ _Float16 saturateHalf(float v) {
+  return static_cast<_Float16>(fminf(fmaxf(v, -65504.0f), 65504.0f));
+}
+
+// The WMMA kernel: a workgroup takes two consecutive tokens' R = 8 query
+// heads of one KV head - a 16-row tile - over the union of the two tokens'
+// selections and the tails' pools, masked per token, four pools (16 keys) a
+// step. It is a pipeline of two waves, so that Q and the output each have a
+// wave's registers and the caches are read in place.
+//
+// Wave 0 holds Q and makes a step's probabilities. With the keys as operand
+// A and the queries as operand B, lane (col, half) holds query row col
+// against keys 2 i + half, so a row's online softmax stays in its two lanes.
+// Wave 1 holds the output and multiplies the previous step's probabilities,
+// rows by keys as operand A, by the values of the pool-major cache. A step
+// crosses in shared memory: two buffers, one barrier a step.
+__global__ void __launch_bounds__(64)
+    attendPairKernel(const float *q, const __half *kCache, const __half *vPool,
+                     const uint32_t *sel, int64_t words, const int64_t *pos,
+                     int64_t T, int64_t H, int64_t G, float scale, float *out) {
 #if !defined(__HIP_DEVICE_COMPILE__) || (HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12)
-  constexpr int D = 256, R = 8, KPOOL = 4, KEYS = 16;
-  __shared__ uint16_t list[kWmmaMaxList];
-  __shared__ uint8_t picks[kWmmaMaxList];  // bit j: token j selected the pool
-  __shared__ int32_t counts[128];
-  __shared__ int32_t listSize;
-  __shared__ float sPart[4][16][16];
-  __shared__ __align__(16) _Float16 vT[D][KEYS + 8];
-  __shared__ __align__(16) _Float16 pT[16][KEYS + 8];
+  constexpr int D = 256, R = 8, KPOOL = 4;
+  // Entry: the pool, bit 24 + j set when token j selected it.
+  __shared__ __align__(16) uint32_t list[kPairList];
+  __shared__ int listCount;
+  // A step's probabilities [buffer][key parity][row][8 keys], the rows'
+  // rescales [buffer][row parity][8 rows], and the rows' sums at the end.
+  __shared__ __align__(16) _Float16 probs[2][2][16][8];
+  __shared__ __align__(16) float rescale[2][2][8];
+  __shared__ __align__(16) float sums[2][8];
 
-  const int tid = threadIdx.x;
-  const int wave = tid / 32, lane = tid % 32, col = lane % 16, half = lane / 16;
+  const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int col = lane % 16, half = lane / 16;
   const int64_t t0 = static_cast<int64_t>(blockIdx.x) * 2;
   const int64_t g = blockIdx.y;
-  const int64_t tokens = min<int64_t>(2, T - t0);
+  const int tokens = static_cast<int>(min<int64_t>(2, T - t0));
   const int64_t rFirst = *pos + t0, rLast = rFirst + tokens - 1;
-  const int64_t P = rLast / KPOOL + 1;
-  const int64_t tailFrom = rFirst / KPOOL;
-  const int64_t nw = (P + 31) / 32;
+  const int64_t rowStride = G * D;
 
-  // The union of the two selections and the tails' pools, ascending.
-  {
-    const int64_t per = (nw + 127) / 128;
-    const int64_t w0 = tid * per, w1 = min(w0 + per, nw);
+  if (wave == 0) {
+    // The union, ascending: each lane a run of the selections' words.
+    const int64_t P = rLast / KPOOL + 1; // pools up to rLast's
+    const int64_t tailFrom = rFirst / KPOOL;
+    const int64_t nw = (P + 31) / 32;
+    const int64_t per = (nw + 31) / 32;
+    const int64_t w0 = lane * per, w1 = min(w0 + per, nw);
     auto word = [&](int64_t w, uint32_t &a, uint32_t &b) {
       a = sel[t0 * words + w];
       b = tokens > 1 ? sel[(t0 + 1) * words + w] : 0u;
@@ -506,198 +543,187 @@ __global__ void __launch_bounds__(128)
         u &= (P - base) >= 32 ? ~0u : (1u << (P - base)) - 1u;
       return u;
     };
-    int32_t n = 0;
+    int n = 0;
     for (int64_t w = w0; w < w1; ++w) {
       uint32_t a, b;
       n += __popc(word(w, a, b));
     }
-    counts[tid] = n;
-    __syncthreads();
-    for (int offset = 1; offset < 128; offset *= 2) {
-      const int32_t v = tid >= offset ? counts[tid - offset] : 0;
-      __syncthreads();
-      counts[tid] += v;
-      __syncthreads();
+    int upTo = n;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset *= 2) {
+      const int before = __shfl_up(upTo, offset);
+      if (lane >= offset)
+        upTo += before;
     }
-    int32_t at = counts[tid] - n;
+    if (lane == 31)
+      listCount = min(upTo, kPairList);
+    int at = upTo - n;
     for (int64_t w = w0; w < w1; ++w) {
       uint32_t a, b;
       uint32_t u = word(w, a, b);
-      while (u && at < kWmmaMaxList) {
+      while (u && at < kPairList) {
         const int bit = __ffs(u) - 1;
         u &= u - 1;
-        list[at] = static_cast<uint16_t>(w * 32 + bit);
-        picks[at] = static_cast<uint8_t>(((a >> bit) & 1u) | (((b >> bit) & 1u) << 1));
-        ++at;
+        list[at++] = static_cast<uint32_t>(w * 32 + bit) |
+                     (((a >> bit) & 1u) << 24) | (((b >> bit) & 1u) << 25);
       }
     }
-    if (tid == 127)
-      listSize = min(counts[127], kWmmaMaxList);
+  }
+  __syncthreads();
+  const int listSize = listCount;
+  const int steps = (listSize + KPOOL - 1) / KPOOL;
+
+  // A step's pools: entry j's, or pool 0 (cells that are there, masked) past
+  // the list.
+  auto poolsOf = [&](int c, int32_t *pool, uint32_t *pick, bool *inList) {
+    const Word4 entries = *reinterpret_cast<const Word4 *>(&list[4 * c]);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      inList[j] = 4 * c + j < listSize;
+      pool[j] = inList[j] ? static_cast<int32_t>(entries[j] & 0xffffffu) : 0;
+      pick[j] = inList[j] ? entries[j] >> 24 : 0u;
+    }
+  };
+
+  if (wave == 0) {
+    const int tok = col / R;
+    const bool rowLive = tok < tokens;
+    const int32_t rowR = static_cast<int32_t>(rFirst + tok);
+    const int32_t rowNv = (rowR + 1) / KPOOL;
+    // Q row col (token col / R, head col % R), scaled: operand B's sixteen
+    // k steps.
+    Half16 qb[16];
+    {
+      const float *qr = q + ((t0 + tok) * H + g * R + col % R) * D;
+#pragma unroll
+      for (int kk = 0; kk < 16; ++kk) {
+        float f[16] = {};
+        if (rowLive)
+          __builtin_memcpy(f, qr + kk * 16, sizeof(f));
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+          qb[kk][i] = saturateHalf(f[i] * scale);
+      }
+    }
+    float m = -INFINITY, l = 0.0f;
+    for (int c = 0; c < steps; ++c) {
+      int32_t pool[4];
+      uint32_t pick[4];
+      bool inList[4];
+      poolsOf(c, pool, pick, inList);
+      // Operand A: this lane's key is `col`, cell col % 4 of pool col / 4.
+      int32_t myPool = pool[0];
+#pragma unroll
+      for (int j = 1; j < 4; ++j)
+        myPool = col / 4 == j ? pool[j] : myPool;
+      const __half *kr = kCache +
+                         (static_cast<int64_t>(myPool) * KPOOL + col % 4) *
+                             rowStride +
+                         g * D;
+      Float8 s = {};
+#pragma unroll
+      for (int kk = 0; kk < 16; ++kk) {
+        const Half16 ka = *reinterpret_cast<const Half16 *>(kr + kk * 16);
+        s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka, qb[kk], s);
+      }
+      float v[8];
+      float mx = -INFINITY;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int key = 2 * i + half, j = i / 2;
+        const int32_t cell = pool[j] * KPOOL + key % 4;
+        const bool keep = inList[j] && rowLive && cell <= rowR &&
+                          (pool[j] >= rowNv || ((pick[j] >> tok) & 1u));
+        v[i] = keep ? s[i] : -INFINITY;
+        mx = fmaxf(mx, v[i]);
+      }
+      mx = fmaxf(mx, __shfl_xor(mx, 16));
+      const float mNew = fmaxf(m, mx);
+      const bool none = mNew == -INFINITY; // nothing kept yet for this row
+      const float corr = none ? 1.0f : __expf(m - mNew);
+      Half8 p;
+      float sum = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float e = none ? 0.0f : __expf(v[i] - mNew);
+        sum += e;
+        p[i] = static_cast<_Float16>(e);
+      }
+      sum += __shfl_xor(sum, 16);
+      l = l * corr + sum;
+      m = mNew;
+      __builtin_memcpy(&probs[c % 2][half][col][0], &p, sizeof(p));
+      rescale[c % 2][col % 2][col / 2] = corr;
+      __syncthreads();
+    }
+    sums[col % 2][col / 2] = l;
     __syncthreads();
+    return;
   }
 
-  // Q as A fragments: row `col` (token col / 8, head col % 8), the wave's four
-  // 16-value k steps.
-  Half16 qa[4];
-  {
-    const int64_t tj = t0 + col / R;
-    const bool live = col / R < tokens;
-    const float *qr = q + (tj * H + g * R + col % R) * D + wave * 64;
+  Float8 o[16];
 #pragma unroll
-    for (int kk = 0; kk < 4; ++kk)
+  for (int n = 0; n < 16; ++n)
+    o[n] = Float8{};
+  __syncthreads(); // step 0 is being made
+  for (int c = 0; c < steps; ++c) {
+    int32_t pool[4];
+    uint32_t pick[4];
+    bool inList[4];
+    poolsOf(c, pool, pick, inList);
+    const __half *vr[4];
 #pragma unroll
-      for (int i = 0; i < 16; ++i)
-        qa[kk][i] = static_cast<_Float16>(live ? qr[kk * 16 + i] : 0.0f);
-  }
-  // Rows of this lane's accumulator entries: 2i + half.
-  int64_t rowR[8], rowNv[8];
-  bool rowLive[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int row = 2 * i + half;
-    rowLive[i] = row / R < tokens;
-    rowR[i] = rFirst + row / R;
-    rowNv[i] = (rowR[i] + 1) / KPOOL;
-  }
-  Float8 o[4] = {};
-  float m[8], l[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    m[i] = -INFINITY;
-    l[i] = 0.0f;
-  }
-  const int64_t rowStride = G * D;
-
-  const int chunks = (listSize * KPOOL + KEYS - 1) / KEYS;
-  // The cell of key `ki` of the list (cell 0, finite and masked, past it).
-  auto cellOf = [&](int ki) -> int64_t {
-    const int e = ki / KPOOL;
-    return e < listSize ? static_cast<int64_t>(list[e]) * KPOOL + ki % KPOOL : 0;
-  };
-  // A chunk's loads, issued a chunk ahead: this lane's key's four 16-value
-  // slices of the wave's D range, and V for two (key pair, part) slots - keys
-  // 2kp, 2kp+1, values part*8.. - so the transposed stores pair the keys.
-  Half16 kNext[4];
-  uint4 vNext[2][2];
-  auto prefetch = [&](int c) {
-    const int64_t kc = cellOf(c * KEYS + col);
-    const __half *kr = kCache + kc * rowStride + g * D + wave * 64;
-#pragma unroll
-    for (int kk = 0; kk < 4; ++kk)
-      kNext[kk] = *reinterpret_cast<const Half16 *>(kr + kk * 16);
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int slot = tid + j * 128;
-      const int kp = slot / (D / 8), part = slot % (D / 8);
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int64_t vc = cellOf(c * KEYS + 2 * kp + e);
-        vNext[j][e] = reinterpret_cast<const uint4 *>(vCache + vc * rowStride + g * D)[part];
-      }
-    }
-  };
-  if (chunks > 0)
-    prefetch(0);
-
-  for (int c = 0; c < chunks; ++c) {
-    Half16 kCur[4];
-    uint4 vCur[2][2];
-#pragma unroll
-    for (int kk = 0; kk < 4; ++kk)
-      kCur[kk] = kNext[kk];
-#pragma unroll
-    for (int j = 0; j < 2; ++j)
-#pragma unroll
-      for (int e = 0; e < 2; ++e)
-        vCur[j][e] = vNext[j][e];
-    if (c + 1 < chunks)
-      prefetch(c + 1);
-
-    // This lane's key (column): cell of entry (c * 16 + col) / 4.
-    const int keyIndex = c * KEYS + col;
-    const int entry = keyIndex / KPOOL;
-    const bool inList = entry < listSize;
-    const int64_t pool = inList ? list[entry] : 0;
-    const int64_t cell = pool * KPOOL + keyIndex % KPOOL;
-    const uint8_t pick = inList ? picks[entry] : 0;
-
-    Float8 s = {};
-#pragma unroll
-    for (int kk = 0; kk < 4; ++kk)
-      s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[kk], kCur[kk], s);
-    __syncthreads(); // the previous chunk's readers of sPart, vT and pT
+    for (int j = 0; j < 4; ++j)
+      vr[j] = vPool + (static_cast<int64_t>(pool[j]) * G + g) * (D * KPOOL) +
+              col * 64;
+    // The rows' maxima rarely rise once the nearest pools are in.
+    Float8 cv;
+    __builtin_memcpy(&cv, &rescale[c % 2][half][0], sizeof(cv));
+    bool rose = false;
 #pragma unroll
     for (int i = 0; i < 8; ++i)
-      sPart[wave][2 * i + half][col] = s[i];
-    // V of the chunk, transposed: vT[d][key], two keys a 32-bit store.
+      rose = rose || cv[i] != 1.0f;
+    if (rose) {
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int slot = tid + j * 128;
-      const int kp = slot / (D / 8), part = slot % (D / 8);
-      const uint16_t *a = reinterpret_cast<const uint16_t *>(&vCur[j][0]);
-      const uint16_t *b = reinterpret_cast<const uint16_t *>(&vCur[j][1]);
+      for (int n = 0; n < 16; ++n)
+        o[n] *= cv;
+    }
+    Half8 even, odd;
+    __builtin_memcpy(&even, &probs[c % 2][0][col][0], sizeof(even));
+    __builtin_memcpy(&odd, &probs[c % 2][1][col][0], sizeof(odd));
+    const Half16 pa = __builtin_shufflevector(even, odd, 0, 8, 1, 9, 2, 10, 3,
+                                              11, 4, 12, 5, 13, 6, 14, 7, 15);
 #pragma unroll
-      for (int e = 0; e < 8; ++e)
-        *reinterpret_cast<uint32_t *>(&vT[part * 8 + e][2 * kp]) =
-            static_cast<uint32_t>(a[e]) | (static_cast<uint32_t>(b[e]) << 16);
+    for (int gn = 0; gn < 4; ++gn) {
+      uint64_t quads[4][4]; // [pool][n]: the pool's four keys of a column
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        __builtin_memcpy(quads[j], vr[j] + gn * 16, sizeof(quads[j]));
+#pragma unroll
+      for (int x = 0; x < 4; ++x) {
+        uint64_t keys[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          keys[j] = quads[j][x];
+        Half16 vb;
+        __builtin_memcpy(&vb, keys, sizeof(vb));
+        o[4 * gn + x] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            pa, vb, o[4 * gn + x]);
+      }
     }
     __syncthreads();
-
-    // The full scores, masked, and the online softmax of each row.
-    float p[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int row = 2 * i + half;
-      float v = (sPart[0][row][col] + sPart[1][row][col] + sPart[2][row][col] +
-                 sPart[3][row][col]) * scale;
-      const int j = row / R;
-      const bool keepKey = inList && rowLive[i] && cell <= rowR[i] &&
-                           (pool >= rowNv[i] || ((pick >> j) & 1));
-      v = keepKey ? v : -INFINITY;
-      float mx = v;
-#pragma unroll
-      for (int offset = 8; offset > 0; offset /= 2)
-        mx = fmaxf(mx, __shfl_xor(mx, offset));
-      const float mNew = fmaxf(m[i], mx);
-      const float corr = mNew == -INFINITY ? 1.0f : __expf(m[i] - mNew);
-      p[i] = mNew == -INFINITY ? 0.0f : __expf(v - mNew);
-      float sum = p[i];
-#pragma unroll
-      for (int offset = 8; offset > 0; offset /= 2)
-        sum += __shfl_xor(sum, offset);
-      l[i] = l[i] * corr + sum;
-      m[i] = mNew;
-#pragma unroll
-      for (int n = 0; n < 4; ++n)
-        o[n][i] *= corr;
-    }
-    if (wave == 0) {
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-        pT[2 * i + half][col] = static_cast<_Float16>(p[i]);
-    }
-    __syncthreads();
-    // P (rows x keys) as an A fragment, V's columns as B fragments; LDS rows
-    // are 48 bytes, so each fragment is two 16-byte reads.
-    const Half16 pa = *reinterpret_cast<const Half16 *>(&pT[col][0]);
-#pragma unroll
-    for (int n = 0; n < 4; ++n) {
-      const int d = wave * 64 + n * 16 + col;
-      const Half16 vb = *reinterpret_cast<const Half16 *>(&vT[d][0]);
-      o[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, o[n]);
-    }
   }
-
+  Float8 total;
+  __builtin_memcpy(&total, &sums[half][0], sizeof(total));
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    if (!rowLive[i] || l[i] == 0.0f)
-      continue;
     const int row = 2 * i + half;
-    const int64_t tj = t0 + row / R;
-    float *orow = out + (tj * H + g * R + row % R) * D + wave * 64;
-    const float inv = 1.0f / l[i];
+    if (row / R >= tokens || total[i] == 0.0f)
+      continue;
+    float *orow = out + ((t0 + row / R) * H + g * R + row % R) * D;
+    const float inv = 1.0f / total[i];
 #pragma unroll
-    for (int n = 0; n < 4; ++n)
+    for (int n = 0; n < 16; ++n)
       orow[n * 16 + col] = o[n][i] * inv;
   }
 #else
@@ -705,240 +731,7 @@ __global__ void __launch_bounds__(128)
 #endif
 }
 
-// Eight tokens a workgroup: 8 waves, 64 rows (8 tokens x R = 8 query heads
-// of one KV head, four 16-row M tiles) over the union of the eight
-// selections and tails. Wave w multiplies M tile w % 4 by the keys over half
-// w / 4 of D (the halves' S partials summed in LDS) and by V over the same
-// half of D. A chunk's keys and values, staged once in LDS, serve all eight
-// tokens, which is what the two-token kernel spends its time re-reading.
-constexpr int kWide = 8;                       // tokens a workgroup
-constexpr int kWideMaxList = kWide * 512 + 16; // the budget's pools, the tails
-
-__global__ void __launch_bounds__(256)
-    attendWideKernel(const float *q, const __half *kCache, const __half *vCache,
-                     const uint32_t *sel, int64_t words, const int64_t *pos,
-                     int64_t T, int64_t H, int64_t G, float scale, float *out) {
-#if !defined(__HIP_DEVICE_COMPILE__) || (HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12)
-  constexpr int D = 256, R = 8, KPOOL = 4, KEYS = 16;
-  __shared__ uint16_t list[kWideMaxList];
-  __shared__ uint8_t picks[kWideMaxList]; // bit j: token j selected the pool
-  __shared__ int32_t counts[256];
-  __shared__ int32_t listSize;
-  __shared__ __align__(16) _Float16 ks[KEYS][D + 8];
-  __shared__ __align__(16) _Float16 vT[D][KEYS + 8];
-  __shared__ float sPart[8][16][16];
-  __shared__ __align__(16) _Float16 pT[4][16][KEYS + 8];
-
-  const int tid = threadIdx.x;
-  const int wave = tid / 32, lane = tid % 32, col = lane % 16, half = lane / 16;
-  const int mt = wave % 4, kh = wave / 4;
-  const int64_t t0 = static_cast<int64_t>(blockIdx.x) * kWide;
-  const int64_t g = blockIdx.y;
-  const int64_t tokens = min<int64_t>(kWide, T - t0);
-  const int64_t rFirst = *pos + t0, rLast = rFirst + tokens - 1;
-  const int64_t P = rLast / KPOOL + 1;
-  const int64_t tailFrom = rFirst / KPOOL;
-  const int64_t nw = (P + 31) / 32;
-
-  {
-    const int64_t per = (nw + 255) / 256;
-    const int64_t w0 = tid * per, w1 = min(w0 + per, nw);
-    auto word = [&](int64_t w, uint32_t *b) {
-      uint32_t u = 0;
-#pragma unroll
-      for (int j = 0; j < kWide; ++j) {
-        b[j] = j < tokens ? sel[(t0 + j) * words + w] : 0u;
-        u |= b[j];
-      }
-      const int64_t base = w * 32;
-      if (base + 31 >= tailFrom)
-        u |= tailFrom <= base ? ~0u : ~0u << (tailFrom - base);
-      if (base + 32 > P)
-        u &= (P - base) >= 32 ? ~0u : (1u << (P - base)) - 1u;
-      return u;
-    };
-    uint32_t b[kWide];
-    int32_t n = 0;
-    for (int64_t w = w0; w < w1; ++w)
-      n += __popc(word(w, b));
-    counts[tid] = n;
-    __syncthreads();
-    for (int offset = 1; offset < 256; offset *= 2) {
-      const int32_t v = tid >= offset ? counts[tid - offset] : 0;
-      __syncthreads();
-      counts[tid] += v;
-      __syncthreads();
-    }
-    int32_t at = counts[tid] - n;
-    for (int64_t w = w0; w < w1; ++w) {
-      uint32_t u = word(w, b);
-      while (u && at < kWideMaxList) {
-        const int bit = __ffs(u) - 1;
-        u &= u - 1;
-        uint8_t pk = 0;
-#pragma unroll
-        for (int j = 0; j < kWide; ++j)
-          pk |= static_cast<uint8_t>(((b[j] >> bit) & 1u) << j);
-        list[at] = static_cast<uint16_t>(w * 32 + bit);
-        picks[at] = pk;
-        ++at;
-      }
-    }
-    if (tid == 255)
-      listSize = min(counts[255], kWideMaxList);
-    __syncthreads();
-  }
-
-  // Q of M tile mt (row = mt * 16 + col: token row / 8, head row % 8), the
-  // eight 16-value k steps of half kh of D.
-  Half16 qa[8];
-  {
-    const int row = mt * 16 + col;
-    const bool live = row / R < tokens;
-    const float *qr = q + ((t0 + row / R) * H + g * R + row % R) * D + kh * 128;
-#pragma unroll
-    for (int kk = 0; kk < 8; ++kk)
-#pragma unroll
-      for (int i = 0; i < 16; ++i)
-        qa[kk][i] = static_cast<_Float16>(live ? qr[kk * 16 + i] : 0.0f);
-  }
-  int32_t rowR[8], rowNv[8], rowTok[8];
-  bool rowLive[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int row = mt * 16 + 2 * i + half;
-    rowTok[i] = row / R;
-    rowLive[i] = rowTok[i] < tokens;
-    rowR[i] = static_cast<int32_t>(rFirst + rowTok[i]);
-    rowNv[i] = (rowR[i] + 1) / KPOOL;
-  }
-  Float8 o[8] = {};
-  float m[8], l[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    m[i] = -INFINITY;
-    l[i] = 0.0f;
-  }
-  const int64_t rowStride = G * D;
-  auto cellOf = [&](int ki) -> int64_t {
-    const int e = ki / KPOOL;
-    return e < listSize ? static_cast<int64_t>(list[e]) * KPOOL + ki % KPOOL : 0;
-  };
-  // A chunk's loads, a chunk ahead: K row tid / 32's part tid % 32 twice
-  // over (16 keys x 32 parts = 512 = 2 per thread), V for (key pair, part)
-  // slot tid: keys 2kp, 2kp + 1.
-  uint4 kNext[2], vNext[2];
-  auto prefetch = [&](int c) {
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int slot = tid + j * 256;
-      const int key = slot / 32, part = slot % 32;
-      kNext[j] = reinterpret_cast<const uint4 *>(
-          kCache + cellOf(c * KEYS + key) * rowStride + g * D)[part];
-    }
-    const int kp = tid / 32, part = tid % 32;
-#pragma unroll
-    for (int e = 0; e < 2; ++e)
-      vNext[e] = reinterpret_cast<const uint4 *>(
-          vCache + cellOf(c * KEYS + 2 * kp + e) * rowStride + g * D)[part];
-  };
-  const int chunks = (listSize * KPOOL + KEYS - 1) / KEYS;
-  if (chunks > 0)
-    prefetch(0);
-
-  for (int c = 0; c < chunks; ++c) {
-    __syncthreads(); // the previous chunk's readers of ks, vT, sPart and pT
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int slot = tid + j * 256;
-      *reinterpret_cast<uint4 *>(&ks[slot / 32][(slot % 32) * 8]) = kNext[j];
-    }
-    {
-      const int kp = tid / 32, part = tid % 32;
-      const uint16_t *a = reinterpret_cast<const uint16_t *>(&vNext[0]);
-      const uint16_t *b = reinterpret_cast<const uint16_t *>(&vNext[1]);
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        *reinterpret_cast<uint32_t *>(&vT[part * 8 + e][2 * kp]) =
-            static_cast<uint32_t>(a[e]) | (static_cast<uint32_t>(b[e]) << 16);
-    }
-    __syncthreads();
-    if (c + 1 < chunks)
-      prefetch(c + 1);
-
-    Float8 s = {};
-#pragma unroll
-    for (int kk = 0; kk < 8; ++kk) {
-      const Half16 kb = *reinterpret_cast<const Half16 *>(&ks[col][kh * 128 + kk * 16]);
-      s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[kk], kb, s);
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-      sPart[wave][2 * i + half][col] = s[i];
-    __syncthreads();
-
-    const int keyIndex = c * KEYS + col;
-    const int entry = keyIndex / KPOOL;
-    const bool inList = entry < listSize;
-    const int32_t pool = inList ? list[entry] : 0;
-    const int32_t cell = pool * KPOOL + keyIndex % KPOOL;
-    const uint8_t pick = inList ? picks[entry] : 0;
-    float p[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int r = 2 * i + half;
-      float v = (sPart[mt][r][col] + sPart[mt + 4][r][col]) * scale;
-      const bool keepKey = inList && rowLive[i] && cell <= rowR[i] &&
-                           (pool >= rowNv[i] || ((pick >> rowTok[i]) & 1));
-      v = keepKey ? v : -INFINITY;
-      float mx = v;
-#pragma unroll
-      for (int offset = 8; offset > 0; offset /= 2)
-        mx = fmaxf(mx, __shfl_xor(mx, offset));
-      const float mNew = fmaxf(m[i], mx);
-      const float corr = mNew == -INFINITY ? 1.0f : __expf(m[i] - mNew);
-      p[i] = mNew == -INFINITY ? 0.0f : __expf(v - mNew);
-      float sum = p[i];
-#pragma unroll
-      for (int offset = 8; offset > 0; offset /= 2)
-        sum += __shfl_xor(sum, offset);
-      l[i] = l[i] * corr + sum;
-      m[i] = mNew;
-#pragma unroll
-      for (int n = 0; n < 8; ++n)
-        o[n][i] *= corr;
-    }
-    if (kh == 0) {
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-        pT[mt][2 * i + half][col] = static_cast<_Float16>(p[i]);
-    }
-    __syncthreads();
-    const Half16 pa = *reinterpret_cast<const Half16 *>(&pT[mt][col][0]);
-#pragma unroll
-    for (int n = 0; n < 8; ++n) {
-      const Half16 vb = *reinterpret_cast<const Half16 *>(&vT[kh * 128 + n * 16 + col][0]);
-      o[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, o[n]);
-    }
-  }
-
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    if (!rowLive[i] || l[i] == 0.0f)
-      continue;
-    const int row = mt * 16 + 2 * i + half;
-    float *orow = out + ((t0 + row / R) * H + g * R + row % R) * D + kh * 128;
-    const float inv = 1.0f / l[i];
-#pragma unroll
-    for (int n = 0; n < 8; ++n)
-      orow[n * 16 + col] = o[n][i] * inv;
-  }
-#else
-  __builtin_trap();
-#endif
-}
-
-// gfx11's wave32 WMMA layouts, which attendWmmaKernelEntry assumes.
+// gfx11's wave32 WMMA layouts, which the WMMA kernels assume.
 bool useWmma() {
   static const bool gfx11 = [] {
     int device = 0;
@@ -953,36 +746,42 @@ bool useWmma() {
 
 } // namespace
 
+bool poolMajorValues() { return useWmma(); }
+
+hipError_t poolValues(hipStream_t s, const void *vCache, void *vPool,
+                      const int64_t *pos, int64_t T, int64_t cells, int64_t G,
+                      int64_t D, int64_t kpool) {
+  if (D != 256 || kpool != 4)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(poolValuesKernel,
+                     dim3(static_cast<unsigned>(ceilDiv(T, kpool) + 1),
+                          static_cast<unsigned>(G)),
+                     dim3(256), 0, s, static_cast<const __half *>(vCache),
+                     static_cast<__half *>(vPool), pos, T, cells, G);
+  return hipGetLastError();
+}
+
 hipError_t attend(hipStream_t s, const float *q, const void *kCache,
-                  const void *vCache, const uint32_t *sel, int64_t words,
-                  const int64_t *pos, int64_t T, int64_t H, int64_t G,
-                  int64_t D, int64_t kpool, float scale, float *out,
-                  int64_t visiblePools, int64_t wideBelowPools) {
+                  const void *vCache, const void *vPool, const uint32_t *sel,
+                  int64_t words, const int64_t *pos, int64_t T, int64_t H,
+                  int64_t G, int64_t D, int64_t kpool, int64_t budget,
+                  float scale, float *out) {
   if (D != 256 || H / G != 8 || kpool != 4 || H % G != 0)
     return hipErrorInvalidValue;
-  constexpr int TT = kAttendRows / 8;
   (void)hipGetLastError();
-  // Eight tokens share keys best while their selections overlap: a step of
-  // many tokens over at most wideBelowPools visible pools. Past that (or a
-  // step of a few) the eight's union outgrows what sharing saves.
-  if (useWmma() && T >= 64 && visiblePools <= wideBelowPools) {
-    hipLaunchKernelGGL(attendWideKernel,
-                       dim3(static_cast<unsigned>(ceilDiv(T, kWide)),
-                            static_cast<unsigned>(G)),
-                       dim3(256), 0, s, q, static_cast<const __half *>(kCache),
-                       static_cast<const __half *>(vCache), sel, words, pos, T,
-                       H, G, scale, out);
-    return hipGetLastError();
-  }
-  if (useWmma()) {
-    hipLaunchKernelGGL(attendWmmaKernelEntry,
+  if (vPool && useWmma() && budget <= kPairBudget) {
+    hipLaunchKernelGGL(attendPairKernel,
                        dim3(static_cast<unsigned>(ceilDiv(T, 2)),
                             static_cast<unsigned>(G)),
-                       dim3(128), 0, s, q, static_cast<const __half *>(kCache),
-                       static_cast<const __half *>(vCache), sel, words, pos, T,
+                       dim3(64), 0, s, q, static_cast<const __half *>(kCache),
+                       static_cast<const __half *>(vPool), sel, words, pos, T,
                        H, G, scale, out);
     return hipGetLastError();
   }
+  constexpr int TT = kAttendRows / 8;
+  if (TT * (budget + 1) > kMaxPools)
+    return hipErrorInvalidValue;
   hipLaunchKernelGGL((attendKernel<256, 8, 4>),
                      dim3(static_cast<unsigned>(ceilDiv(T, TT)),
                           static_cast<unsigned>(G)),
@@ -993,7 +792,7 @@ hipError_t attend(hipStream_t s, const float *q, const void *kCache,
   return hipGetLastError();
 }
 
-hipError_t updatePools(hipStream_t s, const float *raw, float *pooled,
+hipError_t updatePools(hipStream_t s, const float *raw, void *pooled,
                        const float *w, const int64_t *pos, int64_t T,
                        int64_t kpool, int64_t D, int64_t nRot, float base,
                        float eps) {
@@ -1003,22 +802,31 @@ hipError_t updatePools(hipStream_t s, const float *raw, float *pooled,
   (void)hipGetLastError();
   hipLaunchKernelGGL(updatePoolsKernel,
                      dim3(static_cast<unsigned>(T / kpool + 2)), dim3(threads),
-                     D * sizeof(float), s, raw, pooled, w, pos, T, kpool, D,
-                     nRot, base, eps);
+                     D * sizeof(float), s, raw, static_cast<__half *>(pooled), w,
+                     pos, T, kpool, D, nRot, base, eps);
   return hipGetLastError();
 }
 
-hipError_t scorePools(hipStream_t s, const float *q, const float *pooled,
+hipError_t scorePools(hipStream_t s, const void *q, const void *pooled,
                       float *scores, int64_t ld, const int64_t *pos, int64_t T,
                       int64_t H, int64_t D, int64_t kpool, int64_t maxPools) {
   if (D != 128 || maxPools <= 0)
     return maxPools <= 0 ? hipSuccess : hipErrorInvalidValue;
+  const __half *q16 = static_cast<const __half *>(q);
+  const __half *pooled16 = static_cast<const __half *>(pooled);
+  (void)hipGetLastError();
+  if (useWmma() && H == 4) {
+    const dim3 grid(static_cast<unsigned>(ceilDiv(maxPools, kScoreSegment)),
+                    static_cast<unsigned>(ceilDiv(T, 8)));
+    hipLaunchKernelGGL(scorePoolsWmmaKernel, grid, dim3(32), 0, s, q16,
+                       pooled16, scores, ld, pos, T, kpool);
+    return hipGetLastError();
+  }
   const size_t lds = (kScoreTokens * H * D + kScorePools * (D + 1)) * sizeof(float);
   const dim3 grid(static_cast<unsigned>(ceilDiv(maxPools, kScorePools)),
                   static_cast<unsigned>(ceilDiv(T, kScoreTokens)));
-  (void)hipGetLastError();
-  hipLaunchKernelGGL(scorePoolsKernel<128>, grid, dim3(256), lds, s, q, pooled,
-                     scores, ld, pos, T, H, kpool);
+  hipLaunchKernelGGL(scorePoolsKernel<128>, grid, dim3(256), lds, s, q16,
+                     pooled16, scores, ld, pos, T, H, kpool);
   return hipGetLastError();
 }
 
@@ -1029,29 +837,6 @@ hipError_t selectPools(hipStream_t s, const float *scores, int64_t ld,
   hipLaunchKernelGGL(selectPoolsKernel, dim3(static_cast<unsigned>(T)),
                      dim3(256), 2 * words * sizeof(uint32_t), s, scores, ld,
                      sel, words, pos, kpool, budget);
-  return hipGetLastError();
-}
-
-hipError_t compactTile(hipStream_t s, const uint32_t *sel, int64_t words,
-                       const int64_t *pos, int64_t first, int64_t count,
-                       int64_t kpool, int64_t budget, int32_t *pools,
-                       int32_t *cells, const void *kCache, const void *vCache,
-                       void *kc, void *vc, int64_t rowHalves, int64_t *lastRow,
-                       void *mask, int64_t cap) {
-  if (rowHalves % 8 != 0)
-    return hipErrorInvalidValue;
-  (void)hipGetLastError();
-  hipLaunchKernelGGL(unionPoolsKernel, dim3(1), dim3(1024), 0, s, sel, words,
-                     pos, first, count, kpool, pools, lastRow);
-  hipLaunchKernelGGL(gatherCellsKernel, dim3(1024), dim3(64), 0, s, pools, cells,
-                     static_cast<const uint4 *>(kCache),
-                     static_cast<const uint4 *>(vCache), static_cast<uint4 *>(kc),
-                     static_cast<uint4 *>(vc), rowHalves / 8, lastRow, kpool);
-  hipLaunchKernelGGL(tileMaskKernel,
-                     dim3(static_cast<unsigned>(ceilDiv(cap, 256 * 8)),
-                          static_cast<unsigned>(count)),
-                     dim3(256), 0, s, sel, words, pos, first, kpool, budget,
-                     cells, lastRow, static_cast<__half *>(mask), cap);
   return hipGetLastError();
 }
 

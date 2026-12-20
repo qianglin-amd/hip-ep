@@ -11,73 +11,21 @@
 #include "Moe.h"
 
 #include "GgufFile.h"
+#include "WmmaProduct.h"
 
 #include "hip/kquant_iquant_grids.h"
-#include "hip_arch_compat.h"
 
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
-#include <cstring>
 
 namespace hipep::gguf::moe {
 
 namespace {
 
-constexpr int kThreads = 256;
-// Routes a record holds: eight 16-row tiles, one accumulator each.
-constexpr int kRows = 128;
-// K values of the activation rows a stage holds in shared memory.
-constexpr int kStage = 64;
+using namespace wmma;
+
 constexpr int kMaxExperts = 1024;
-
-using Half16 = _Float16 __attribute__((ext_vector_type(16)));
-using Float8 = float __attribute__((ext_vector_type(8)));
-// Sixteen bytes moved as one value.
-using Word4 = uint32_t __attribute__((ext_vector_type(4)));
-
-// Shared memory is 32 banks of four bytes, and lanes that read one bank in
-// one instruction take turns. A stage's rows are 128 bytes, so stored plainly
-// the sixteen rows a wave reads one K chunk of would share four banks.
-// 16-byte chunk `chunk` of row `row` is kept at this chunk instead: eight
-// consecutive rows spread a chunk over all the banks.
-__device__ __forceinline__ int swizzled(int chunk, int row) {
-  return chunk ^ (row & 7);
-}
-
-__device__ __forceinline__ uint32_t loadWord(const uint8_t *address) {
-  uint32_t value;
-  __builtin_memcpy(&value, address, sizeof(value));
-  return value;
-}
-
-__device__ __forceinline__ float halfValue(uint32_t bits) {
-  const uint16_t raw = static_cast<uint16_t>(bits);
-  _Float16 h;
-  __builtin_memcpy(&h, &raw, sizeof(h));
-  return static_cast<float>(h);
-}
-
-__device__ __forceinline__ _Float16 saturate(float v) {
-  return static_cast<_Float16>(fminf(fmaxf(v, -65504.0f), 65504.0f));
-}
-
-// Sixteen codes, a byte each in four words, less `zero`, as binary16. A code
-// byte under the byte 0x64 is the binary16 value 1024 + code exactly, so two
-// byte permutations a word widen the codes without an integer conversion.
-__device__ __forceinline__ Half16 codeValues(const uint32_t codes[4],
-                                             float zero) {
-  uint32_t words[8];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    words[2 * i] = __builtin_amdgcn_perm(0x64646464u, codes[i], 0x04010400u);
-    words[2 * i + 1] =
-        __builtin_amdgcn_perm(0x64646464u, codes[i], 0x04030402u);
-  }
-  Half16 v;
-  __builtin_memcpy(&v, words, sizeof(v));
-  return v - static_cast<_Float16>(1024.0f + zero);
-}
 
 __device__ __forceinline__ uint32_t byteOf(const uint32_t *words, int j) {
   return (words[j / 4] >> (8 * (j % 4))) & 0xffu;
@@ -97,11 +45,7 @@ __device__ __forceinline__ void scaleMinK4(const uint32_t *scales, int g,
   }
 }
 
-// A decoder reads one weight row a lane at a time. `Head` is what a 256-value
-// block's values share, `Raw` the packed bytes of stage `stage` of the row
-// (64 values; stage & 3 within its block), and decode() the sixteen values
-// 16 kk.. of stage p of a block, p and kk compile-time constants where it is
-// called.
+// The decoders of WmmaProduct.h's panelProduct.
 
 // Q4_K: d, dmin, scales[12], then 32 bytes a stage: values 0-31 in the low
 // nibbles, 32-63 in the high ones.
@@ -303,17 +247,14 @@ struct Iq4Xs {
 // Block (tile, record): the record's routes against 128 columns of its
 // expert, a wave sixteen of them. GateUp: a wave's lanes are eight gate
 // channels and the same eight of up, and the block writes their SwiGLU;
-// otherwise sixteen channels of one matrix. Activation rows come 64 K values
-// a stage through shared memory, loaded a stage ahead and published to the
-// panel the previous stage did not read, so a stage costs one barrier; each
-// lane dequantizes its channel's packed weights, also loaded a stage ahead.
+// otherwise sixteen channels of one matrix.
 template <typename Dec, bool GateUp>
 __device__ __forceinline__ void
 expertProduct(_Float16 (*panel)[kRows][kStage], const _Float16 *act,
               const uint8_t *w0, const uint8_t *w1, const int32_t *rows,
               const int32_t *records, _Float16 *out, int64_t rowStride, int K,
               int N, int kUsed) {
-#if !defined(__HIP_DEVICE_COMPILE__) || (HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12)
+#if HIPEP_GGUF_WMMA_LAYOUT
   const int rec = blockIdx.y;
   if (rec >= records[0])
     return;
@@ -322,89 +263,22 @@ expertProduct(_Float16 (*panel)[kRows][kStage], const _Float16 *act,
   const int32_t *route = rows + expert * rowStride + record[2];
   const int tid = threadIdx.x, wave = tid / 32, col = tid % 16;
   const int half = (tid / 16) % 2;
-  const int stages = K / kStage, blocks = K / 256;
-
   constexpr int kWaveCols = GateUp ? 8 : 16;
   const int tile = blockIdx.x * 8 * kWaveCols;
   const int n = tile + wave * kWaveCols + col % kWaveCols;
   const uint8_t *wrow =
       ((GateUp && col >= 8) ? w1 : w0) +
-      (static_cast<int64_t>(expert) * N + n) * (blocks * Dec::kBlockBytes);
+      (static_cast<int64_t>(expert) * N + n) * ((K / 256) * Dec::kBlockBytes);
+  const auto rowAt = [&](int row) {
+    const int index = route[row];
+    return reinterpret_cast<const Word4 *>(
+        act + static_cast<int64_t>(GateUp ? index / kUsed : index) * K);
+  };
+  Float8 acc[8];
+  panelProduct<Dec>(panel, rowAt, live, wrow, true, K, acc);
 
-  // This thread stages 16-byte chunk `chunk` of rows rb + 32 rd. Rows past
-  // the last route of a live tile repeat it, so they stay finite.
+  // This thread's 16-byte chunk and first row of the stores below.
   const int rb = tid / 8, chunk = tid % 8;
-  const int staged = (live + 15) & ~15;
-  const Word4 *arow[4];
-#pragma unroll
-  for (int rd = 0; rd < 4; ++rd) {
-    const int row = rb + 32 * rd;
-    arow[rd] = nullptr;
-    if (row < staged) {
-      const int index = route[row < live ? row : live - 1];
-      arow[rd] =
-          reinterpret_cast<const Word4 *>(
-              act + static_cast<int64_t>(GateUp ? index / kUsed : index) * K) +
-          chunk;
-    }
-  }
-  Word4 aNext[4];
-  auto fetch = [&](int stage) {
-#pragma unroll
-    for (int rd = 0; rd < 4; ++rd)
-      if (rb + 32 * rd < staged)
-        aNext[rd] = arow[rd][stage * (kStage / 8)];
-  };
-  auto publish = [&](int buffer) {
-#pragma unroll
-    for (int rd = 0; rd < 4; ++rd)
-      if (rb + 32 * rd < staged)
-        *reinterpret_cast<Word4 *>(
-            &panel[buffer][rb + 32 * rd][swizzled(chunk, rb) * 8]) = aNext[rd];
-  };
-  // Row 16 f + col's sixteen values of K tile kk.
-  auto fragment = [&](int buffer, int f, int kk) {
-    Word4 parts[2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i)
-      parts[i] = *reinterpret_cast<const Word4 *>(
-          &panel[buffer][f * 16 + col][swizzled(2 * kk + i, col) * 8]);
-    Half16 a;
-    __builtin_memcpy(&a, parts, sizeof(a));
-    return a;
-  };
-
-  Float8 acc[8] = {};
-  fetch(0);
-  typename Dec::Raw wNext = Dec::load(wrow, 0);
-  typename Dec::Head hNext = Dec::head(wrow);
-  for (int b = 0; b < blocks; ++b) {
-    const typename Dec::Head hd = hNext;
-    if (b + 1 < blocks)
-      hNext = Dec::head(wrow + (b + 1) * Dec::kBlockBytes);
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      const int stage = 4 * b + p;
-      publish(p % 2);
-      const typename Dec::Raw wCur = wNext;
-      if (stage + 1 < stages) {
-        fetch(stage + 1);
-        wNext = Dec::load(wrow, stage + 1);
-      }
-      HIPDNN_LDS_BARRIER();
-#pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        const Half16 wv = Dec::decode(hd, wCur, p, kk);
-#pragma unroll
-        for (int f = 0; f < 8; ++f) {
-          if (f * 16 < live)
-            acc[f] = HIPDNN_WMMA_F32_16X16X16_F16(fragment(p % 2, f, kk), wv,
-                                                  acc[f]);
-        }
-      }
-    }
-  }
-
   // Accumulator element i of tile f is row 16 f + 2 i + half, column col.
   // The results go through shared memory so the stores are 16-byte chunks of
   // a route's row.
@@ -588,19 +462,6 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
-// gfx11's wave32 WMMA layouts, which expertProduct assumes.
-bool wmmaDevice() {
-  static const bool gfx11 = [] {
-    int device = 0;
-    hipDeviceProp_t props;
-    if (hipGetDevice(&device) != hipSuccess ||
-        hipGetDeviceProperties(&props, device) != hipSuccess)
-      return false;
-    return std::strncmp(props.gcnArchName, "gfx11", 5) == 0;
-  }();
-  return gfx11;
-}
-
 bool decodes(uint32_t type) {
   return type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ4_XS;
 }
@@ -633,7 +494,7 @@ void launchDown(hipStream_t s, dim3 grid, const void *hidden, const void *w,
 
 bool supported(uint32_t gateType, uint32_t upType, uint32_t downType, int64_t E,
                int64_t F, int64_t nExpert) {
-  return wmmaDevice() && gateType == upType && decodes(gateType) &&
+  return wmma::device() && gateType == upType && decodes(gateType) &&
          decodes(downType) && E > 0 && F > 0 && E % 256 == 0 && F % 256 == 0 &&
          nExpert <= kMaxExperts;
 }

@@ -7,9 +7,11 @@
 //
 //   hipep-gguf info     -m model.gguf
 //   hipep-gguf kld      -m model.gguf --base base.kld [--chunks N]
-//   hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3]
+//   hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [--prompt ids.txt]
 //   hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32]
 //
+// `bench` prefills made-up token ids, or the first -p ids of --prompt (a text
+// file of decimal ids, as `llama-tokenize --ids` prints).
 // `kld` reads the log-probabilities llama-perplexity wrote with
 // --kl-divergence-base and compares this runtime's against them, as
 // llama-perplexity --kl-divergence does.
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -72,6 +75,7 @@ void usage() {
                "  hipep-gguf info     -m model.gguf\n"
                "  hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]\n"
                "  hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-c 4096]\n"
+               "                      [--prompt ids.txt]\n"
                "  hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [-c 4096]\n");
 }
 
@@ -236,6 +240,29 @@ int runKld(const Qwen4Model &model, const Args &a) {
   return 0;
 }
 
+// The decimal token ids of a text file, whatever separates them (the form
+// `llama-tokenize --ids` prints).
+std::vector<int32_t> readTokenIds(const std::string &path) {
+  std::ifstream in(path);
+  if (!in)
+    throw std::runtime_error("cannot open " + path);
+  std::vector<int32_t> ids;
+  int64_t value = -1;
+  for (char c; in.get(c);) {
+    if (c >= '0' && c <= '9') {
+      value = std::max<int64_t>(value, 0) * 10 + (c - '0');
+      if (value > INT32_MAX)
+        throw std::runtime_error(path + " holds a number that is not a token id");
+    } else if (value >= 0) {
+      ids.push_back(static_cast<int32_t>(value));
+      value = -1;
+    }
+  }
+  if (value >= 0)
+    ids.push_back(static_cast<int32_t>(value));
+  return ids;
+}
+
 int runBench(const Qwen4Model &model, const Args &a) {
   const int64_t p = a.getInt("p", 512), n = a.getInt("n", 128),
                 reps = a.getInt("r", 3);
@@ -243,10 +270,22 @@ int runBench(const Qwen4Model &model, const Args &a) {
   if (!a.options.count("b"))
     o.maxBatch = std::max<int64_t>(p, 1);
   Qwen4Engine engine(model, o);
-  // Deterministic, varied token ids.
-  std::vector<int32_t> prompt(p);
-  for (int64_t i = 0; i < p; ++i)
-    prompt[i] = static_cast<int32_t>((i * 7919 + 13) % (model.hparams().nVocab - 1000) + 100);
+  std::vector<int32_t> prompt;
+  if (a.options.count("prompt")) {
+    // Text's tokens: what attention selects, and so its cost, follows them.
+    prompt = readTokenIds(a.get("prompt"));
+    if (static_cast<int64_t>(prompt.size()) < p)
+      throw std::runtime_error("--prompt holds fewer than -p tokens");
+    prompt.resize(p);
+    for (int32_t t : prompt)
+      if (t < 0 || t >= model.hparams().nVocab)
+        throw std::runtime_error("--prompt holds a token outside the vocabulary");
+  } else {
+    // Deterministic, varied token ids.
+    prompt.resize(p);
+    for (int64_t i = 0; i < p; ++i)
+      prompt[i] = static_cast<int32_t>((i * 7919 + 13) % (model.hparams().nVocab - 1000) + 100);
+  }
   std::vector<float> logits;
   // Warm-up: one prefill and a few steps.
   engine.decode(prompt.data(), p, p - 1, logits);

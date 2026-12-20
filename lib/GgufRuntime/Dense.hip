@@ -1,0 +1,530 @@
+/*
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * Licensed under the MIT License.
+ */
+
+// The Q8_0 layout follows ggml-common.h of llama.cpp (block_q8_0). llama.cpp
+// is Copyright (c) 2023-2026 The ggml authors and is distributed under the
+// MIT License; see lib/Runtime/Kernels/licenses/llama.cpp/LICENSE.
+
+#include "Dense.h"
+
+#include "GgufFile.h"
+#include "WmmaProduct.h"
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+
+namespace hipep::gguf::dense {
+
+namespace {
+
+using namespace wmma;
+
+// Q8_0: 34-byte blocks of a binary16 scale and 32 signed bytes, two a stage.
+struct Q80 {
+  static constexpr int kBlockBytes = 8 * 34;
+  struct Head {};
+  struct Raw {
+    uint32_t q[16];
+    uint32_t d; // the first block's scale, then the second's
+  };
+  static __device__ __forceinline__ Head head(const uint8_t *) { return {}; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+    const uint8_t *block = row + stage * 68;
+    Raw r;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      r.q[i] = loadWord(block + 2 + 4 * i);
+      r.q[8 + i] = loadWord(block + 36 + 4 * i);
+    }
+    r.d = (loadWord(block) & 0xffffu) | (loadWord(block + 32) & 0xffff0000u);
+    return r;
+  }
+  static __device__ __forceinline__ Half16 decode(const Head &, const Raw &r,
+                                                  int, int kk) {
+    uint32_t c[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      c[i] = r.q[4 * kk + i] ^ 0x80808080u; // the byte plus 128
+    return codeValues(c, 128.0f) * halfOf(r.d >> (16 * (kk / 2)));
+  }
+};
+
+// Unquantized weights become binary16 as they are loaded: a stage's 64 values.
+struct Unpacked {
+  struct Head {};
+  struct Raw {
+    Half16 v[4];
+  };
+  static __device__ __forceinline__ Head head(const uint8_t *) { return {}; }
+  static __device__ __forceinline__ Half16 decode(const Head &, const Raw &r,
+                                                  int, int kk) {
+    return r.v[kk];
+  }
+};
+
+struct F32 : Unpacked {
+  static constexpr int kBlockBytes = 256 * 4;
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+    Raw r;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      float f[16];
+      __builtin_memcpy(f, row + (stage * 4 + kk) * 64, sizeof(f));
+#pragma unroll
+      for (int i = 0; i < 16; ++i)
+        r.v[kk][i] = saturate(f[i]);
+    }
+    return r;
+  }
+};
+
+// BF16: the high half of a binary32 value.
+struct Bf16 : Unpacked {
+  static constexpr int kBlockBytes = 256 * 2;
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+    Raw r;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      uint16_t b[16];
+      __builtin_memcpy(b, row + (stage * 4 + kk) * 32, sizeof(b));
+#pragma unroll
+      for (int i = 0; i < 16; ++i)
+        r.v[kk][i] =
+            saturate(__uint_as_float(static_cast<uint32_t>(b[i]) << 16));
+    }
+    return r;
+  }
+};
+
+// A block's rows and this lane's place: the block takes rows 128 y.. of the
+// activations and tile x of the weight's rows, or, `rowsFast`, rows 128 x..
+// and tile y.
+struct Place {
+  int row0, live, tile, wave, col, half;
+  __device__ explicit Place(int T, bool rowsFast = false) {
+    const int tid = threadIdx.x;
+    row0 = (rowsFast ? blockIdx.x : blockIdx.y) * kRows;
+    tile = rowsFast ? blockIdx.y : blockIdx.x;
+    live = min(kRows, T - row0);
+    wave = tid / 32;
+    col = tid % 16;
+    half = (tid / 16) % 2;
+  }
+};
+
+struct Rows {
+  const _Float16 *act;
+  int64_t stride;
+  int row0;
+  __device__ const Word4 *operator()(int row) const {
+    return reinterpret_cast<const Word4 *>(act + (row0 + row) * stride);
+  }
+};
+
+template <typename Dec>
+__device__ __forceinline__ const uint8_t *weightRow(const uint8_t *w, int n,
+                                                    int K) {
+  return w + static_cast<int64_t>(n) * ((K / 256) * Dec::kBlockBytes);
+}
+
+__device__ __forceinline__ float sigmoid(float x) {
+  return 1.0f / (1.0f + __expf(-x));
+}
+
+// A block: 128 rows against weight rows 128 tile.., a wave sixteen of them.
+template <typename Dec>
+__global__ void __launch_bounds__(kThreads)
+    productKernel(const _Float16 *act, const uint8_t *w, float *out, int T,
+                  int K, int N, bool rowsFast) {
+#if HIPEP_GGUF_WMMA_LAYOUT
+  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
+  const Place at(T, rowsFast);
+  const int first = at.tile * kRows + at.wave * 16;
+  const int n = first + at.col;
+  Float8 acc[8];
+  panelProduct<Dec>(panel, Rows{act, K, at.row0}, at.live,
+                    weightRow<Dec>(w, n < N ? n : 0, K), first < N, K, acc);
+  if (n >= N)
+    return;
+#pragma unroll
+  for (int f = 0; f < 8; ++f) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row = 16 * f + 2 * i + at.half;
+      if (row < at.live)
+        out[static_cast<int64_t>(at.row0 + row) * N + n] = acc[f][i];
+    }
+  }
+#else
+  __builtin_trap(); // launched only where reads() holds
+#endif
+}
+
+// Block (tile, rows): 128 rows against 64 channels, a wave's lanes eight of
+// gate and the same eight of up; the block writes their SwiGLU.
+template <typename Dec>
+__global__ void __launch_bounds__(kThreads)
+    swigluKernel(const _Float16 *act, const uint8_t *gate, const uint8_t *up,
+                 _Float16 *hidden, int T, int K, int F) {
+#if HIPEP_GGUF_WMMA_LAYOUT
+  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
+  const Place at(T);
+  const int first = blockIdx.x * 64 + at.wave * 8;
+  const int n = first + at.col % 8;
+  Float8 acc[8];
+  panelProduct<Dec>(panel, Rows{act, K, at.row0}, at.live,
+                    weightRow<Dec>(at.col < 8 ? gate : up, n < F ? n : 0, K),
+                    first < F, K, acc);
+#pragma unroll
+  for (int f = 0; f < 8; ++f) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row = 16 * f + 2 * i + at.half;
+      const float g = acc[f][i];
+      const float u = __shfl_xor(g, 8);
+      if (at.col < 8 && n < F && row < at.live)
+        hidden[static_cast<int64_t>(at.row0 + row) * F + n] =
+            saturate(g * sigmoid(g) * u);
+    }
+  }
+#else
+  __builtin_trap(); // launched only where reads() holds
+#endif
+}
+
+// K values a block of the mixer's low-rank product takes. The product has
+// few weight rows and many K values, so whole-K blocks would be few and long;
+// cut along K, a step of a few hundred rows still fills the device, and the
+// segments' partial sums meet in memory.
+constexpr int kSegment = 1024;
+// Columns past the low rank (the streams' injection weights).
+constexpr int kMaxInject = 8;
+
+// Block (tile + tiles * segment, rows): 128 rows against 128 of the low-rank
+// weight rows over one K segment, into part [segments, T, lowRank].
+__global__ void __launch_bounds__(kThreads)
+    hcDownPartKernel(const _Float16 *xn, const uint8_t *w, float *part, int T,
+                     int K, int lowRank) {
+#if HIPEP_GGUF_WMMA_LAYOUT
+  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
+  const Place at(T);
+  const int perSegment = lowRank / kRows;
+  const int tile = blockIdx.x % perSegment, segment = blockIdx.x / perSegment;
+  const int n = tile * kRows + at.wave * 16 + at.col;
+  Float8 acc[8];
+  panelProduct<Q80>(panel, Rows{xn + segment * kSegment, K, at.row0}, at.live,
+                    weightRow<Q80>(w, n, K) +
+                        segment * (kSegment / 256) * Q80::kBlockBytes,
+                    true, kSegment, acc);
+  float *dst = part + (static_cast<int64_t>(segment) * T + at.row0) * lowRank + n;
+#pragma unroll
+  for (int f = 0; f < 8; ++f) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row = 16 * f + 2 * i + at.half;
+      if (row < at.live)
+        dst[static_cast<int64_t>(row) * lowRank] = acc[f][i];
+    }
+  }
+#else
+  __builtin_trap(); // launched only where mixes() holds
+#endif
+}
+
+// A thread: eight values of lo, the segments' partial sums scaled and SiLU'd.
+__global__ void hcLowRankKernel(const float *part, _Float16 *lo, int64_t count,
+                                int segments, float scale) {
+  const int64_t i =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+  if (i >= count)
+    return;
+  Float8 sum = {};
+  for (int s = 0; s < segments; ++s) {
+    Float8 v;
+    __builtin_memcpy(&v, part + s * count + i, sizeof(v));
+    sum += v;
+  }
+  sum *= scale;
+  Half8 h;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    h[j] = saturate(sum[j] * sigmoid(sum[j]));
+  __builtin_memcpy(lo + i, &h, sizeof(h));
+}
+
+// Block t: the `rows` weight rows at w against token t's row, a thread one
+// Q8_0 block (32 values) of each; 2 * sigmoid of the scaled products.
+__global__ void hcInjectKernel(const _Float16 *xn, const uint8_t *w,
+                               float *injw, int K, int rows, float scale) {
+  __shared__ float sums[kMaxInject][32];
+  const int64_t t = blockIdx.x;
+  const int tid = threadIdx.x;
+  _Float16 x[32];
+  __builtin_memcpy(x, xn + t * K + tid * 32, sizeof(x));
+  const int64_t rowBytes = static_cast<int64_t>(K / 32) * 34;
+  for (int r = 0; r < rows; ++r) {
+    const uint8_t *block = w + r * rowBytes + tid * 34;
+    int8_t q[32];
+    __builtin_memcpy(q, block + 2, sizeof(q));
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i)
+      dot += static_cast<float>(x[i]) * static_cast<float>(q[i]);
+    dot *= halfValue(loadWord(block));
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2)
+      dot += __shfl_xor(dot, offset);
+    if (tid % 32 == 0)
+      sums[r][tid / 32] = dot;
+  }
+  __syncthreads();
+  if (tid >= rows)
+    return;
+  float total = 0.0f;
+  for (int wave = 0; wave < static_cast<int>(blockDim.x) / 32; ++wave)
+    total += sums[tid][wave];
+  injw[t * rows + tid] = 2.0f * sigmoid(total * scale);
+}
+
+// Block (tile, rows): 128 tokens against 32 channels of each of the four
+// streams' gates, stream wave / 2. The gates' sigmoids then go through shared
+// memory, so a thread mixes eight channels of a token at a time and the
+// streams are read and the mix written 16 bytes at a time.
+__global__ void __launch_bounds__(kThreads)
+    hcUpMixKernel(const _Float16 *lo, const uint8_t *w, const _Float16 *xn,
+                  float *out, _Float16 *out16, int T, int K, int E) {
+#if HIPEP_GGUF_WMMA_LAYOUT
+  constexpr int kStreams = 4, kChannels = 32;
+  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
+  const Place at(T);
+  const int e0 = blockIdx.x * kChannels;
+  const int n = (at.wave / 2) * E + e0 + (at.wave % 2) * 16 + at.col;
+  Float8 acc[8];
+  panelProduct<Q80>(panel, Rows{lo, K, at.row0}, at.live,
+                    weightRow<Q80>(w, n, K), true, K, acc);
+
+  HIPDNN_LDS_BARRIER(); // the last stage's readers
+  // [row][stream][channel], a row's 16-byte chunks swizzled as the panel's.
+  _Float16 (*gates)[2 * kStage] =
+      reinterpret_cast<_Float16 (*)[2 * kStage]>(panel);
+  const int chunk = at.wave * 2 + at.col / 8;
+#pragma unroll
+  for (int f = 0; f < 8; ++f) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row = 16 * f + 2 * i + at.half;
+      gates[row][swizzled(chunk, row) * 8 + at.col % 8] =
+          static_cast<_Float16>(sigmoid(acc[f][i]));
+    }
+  }
+  HIPDNN_LDS_BARRIER();
+  const int tid = threadIdx.x, part = tid % 4;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int row = tid / 4 + 64 * j;
+    if (row >= at.live)
+      continue;
+    const int64_t token = at.row0 + row;
+    const int64_t e = e0 + part * 8;
+    Float8 sum = {};
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+      Half8 g, x;
+      __builtin_memcpy(&g, &gates[row][swizzled(s * 4 + part, row) * 8],
+                       sizeof(g));
+      __builtin_memcpy(&x, xn + (token * kStreams + s) * E + e, sizeof(x));
+      sum += __builtin_convertvector(x, Float8) *
+             __builtin_convertvector(g, Float8);
+    }
+    sum *= 1.0f / kStreams;
+    Half8 h;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      h[i] = saturate(sum[i]);
+    __builtin_memcpy(out + token * E + e, &sum, sizeof(sum));
+    __builtin_memcpy(out16 + token * E + e, &h, sizeof(h));
+  }
+#else
+  __builtin_trap(); // launched only where mixes() holds
+#endif
+}
+
+// Block (t, s): one stream's row, a thread eight values of it, kept in
+// registers between the add and the norm.
+__global__ void postMixNormKernel(float *res, const float *block,
+                                  const float *injw, const float *gamma,
+                                  _Float16 *xn, int hc, int E, float eps) {
+  __shared__ float sums[32];
+  const int64_t ts = blockIdx.x; // t * hc + s
+  const int64_t t = ts / hc, s = ts % hc;
+  const int tid = threadIdx.x, e = tid * 8;
+  Float8 v, b, g;
+  __builtin_memcpy(&v, res + ts * E + e, sizeof(v));
+  __builtin_memcpy(&b, block + t * E + e, sizeof(b));
+  __builtin_memcpy(&g, gamma + s * E + e, sizeof(g));
+  v += b * injw[ts];
+  __builtin_memcpy(res + ts * E + e, &v, sizeof(v));
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    sum += v[i] * v[i];
+#pragma unroll
+  for (int offset = 16; offset > 0; offset /= 2)
+    sum += __shfl_xor(sum, offset);
+  if (tid % 32 == 0)
+    sums[tid / 32] = sum;
+  __syncthreads();
+  sum = 0.0f;
+  for (int wave = 0; wave < static_cast<int>(blockDim.x) / 32; ++wave)
+    sum += sums[wave];
+  v *= g * rsqrtf(sum / static_cast<float>(E) + eps);
+  Half8 h;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    h[i] = saturate(v[i]);
+  __builtin_memcpy(xn + ts * E + e, &h, sizeof(h));
+}
+
+unsigned tiles(int64_t n, int64_t per) {
+  return static_cast<unsigned>((n + per - 1) / per);
+}
+
+// Bytes a kernel reads again at cache speed; past them a pass streams from
+// memory, several times slower (measured).
+constexpr int64_t kNearBytes = int64_t{32} << 20;
+
+template <typename Dec>
+void launchProduct(hipStream_t s, const void *act, const void *w, float *out,
+                   int64_t T, int64_t N, int64_t K) {
+  // Blocks run in the grid's x order, so each pass along x reads the whole
+  // of one operand. The rows and their results take that pass while they
+  // stay near, and the weight is then read once; otherwise the weight does.
+  const bool rowsFast = T * (2 * K + 4 * N) <= kNearBytes;
+  const unsigned nt = tiles(N, kRows), rt = tiles(T, kRows);
+  hipLaunchKernelGGL(productKernel<Dec>,
+                     rowsFast ? dim3(rt, nt) : dim3(nt, rt), dim3(kThreads), 0,
+                     s, static_cast<const _Float16 *>(act),
+                     static_cast<const uint8_t *>(w), out, static_cast<int>(T),
+                     static_cast<int>(K), static_cast<int>(N), rowsFast);
+}
+
+template <typename Dec>
+void launchSwiglu(hipStream_t s, const void *act, const void *gate,
+                  const void *up, void *hidden, int64_t T, int64_t F,
+                  int64_t K) {
+  hipLaunchKernelGGL(swigluKernel<Dec>, dim3(tiles(F, 64), tiles(T, kRows)),
+                     dim3(kThreads), 0, s, static_cast<const _Float16 *>(act),
+                     static_cast<const uint8_t *>(gate),
+                     static_cast<const uint8_t *>(up),
+                     static_cast<_Float16 *>(hidden), static_cast<int>(T),
+                     static_cast<int>(K), static_cast<int>(F));
+}
+
+} // namespace
+
+bool reads(uint32_t wType, int64_t K) {
+  return wmma::device() &&
+         (wType == kQ8_0 || wType == kF32 || wType == kBF16) && K > 0 &&
+         K % 256 == 0;
+}
+
+bool mixes(int64_t hc, int64_t E, int64_t lowRank) {
+  // postMixNormKernel: a block of E / 8 threads, whole waves.
+  return wmma::device() && hc == 4 && E > 0 && E % 256 == 0 && E <= 8192 &&
+         lowRank > 0 && lowRank % 256 == 0;
+}
+
+hipError_t product(hipStream_t s, const void *act, const void *w,
+                   uint32_t wType, float *out, int64_t T, int64_t N,
+                   int64_t K) {
+  if (!reads(wType, K))
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  if (wType == kQ8_0)
+    launchProduct<Q80>(s, act, w, out, T, N, K);
+  else if (wType == kF32)
+    launchProduct<F32>(s, act, w, out, T, N, K);
+  else
+    launchProduct<Bf16>(s, act, w, out, T, N, K);
+  return hipGetLastError();
+}
+
+hipError_t swiglu(hipStream_t s, const void *act, const void *gate,
+                  const void *up, uint32_t wType, void *hidden, int64_t T,
+                  int64_t F, int64_t K) {
+  if (!reads(wType, K))
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  if (wType == kQ8_0)
+    launchSwiglu<Q80>(s, act, gate, up, hidden, T, F, K);
+  else if (wType == kF32)
+    launchSwiglu<F32>(s, act, gate, up, hidden, T, F, K);
+  else
+    launchSwiglu<Bf16>(s, act, gate, up, hidden, T, F, K);
+  return hipGetLastError();
+}
+
+hipError_t postMixNorm(hipStream_t s, float *res, const float *block,
+                       const float *injw, const float *gamma, void *xn,
+                       int64_t T, int64_t hc, int64_t E, float eps) {
+  if (E % 256 != 0 || E > 8192)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(postMixNormKernel, dim3(static_cast<unsigned>(T * hc)),
+                     dim3(static_cast<unsigned>(E / 8)), 0, s, res, block, injw,
+                     gamma, static_cast<_Float16 *>(xn), static_cast<int>(hc),
+                     static_cast<int>(E), eps);
+  return hipGetLastError();
+}
+
+int64_t hcDownScratch(int64_t T, int64_t K, int64_t lowRank) {
+  return K / kSegment * T * lowRank;
+}
+
+hipError_t hcDown(hipStream_t s, const void *xn, const void *w, void *lo,
+                  float *injw, float *scratch, int64_t T, int64_t K, int64_t N,
+                  int64_t lowRank, float scale) {
+  const int64_t inject = N - lowRank;
+  if (!reads(kQ8_0, K) || K % kSegment != 0 || K / 32 > 1024 ||
+      lowRank % kRows != 0 || inject < 0 || inject > kMaxInject ||
+      (inject > 0 && !injw) || !scratch)
+    return hipErrorInvalidValue;
+  const int segments = static_cast<int>(K / kSegment);
+  const uint8_t *weight = static_cast<const uint8_t *>(w);
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcDownPartKernel,
+                     dim3(tiles(lowRank, kRows) * segments, tiles(T, kRows)),
+                     dim3(kThreads), 0, s, static_cast<const _Float16 *>(xn),
+                     weight, scratch, static_cast<int>(T), static_cast<int>(K),
+                     static_cast<int>(lowRank));
+  hipLaunchKernelGGL(hcLowRankKernel, dim3(tiles(T * lowRank, 8 * 256)),
+                     dim3(256), 0, s, scratch, static_cast<_Float16 *>(lo),
+                     T * lowRank, segments, scale);
+  if (inject > 0)
+    hipLaunchKernelGGL(hcInjectKernel, dim3(static_cast<unsigned>(T)),
+                       dim3(static_cast<unsigned>(K / 32)), 0, s,
+                       static_cast<const _Float16 *>(xn),
+                       weight + lowRank * (K / 32) * 34, injw,
+                       static_cast<int>(K), static_cast<int>(inject), scale);
+  return hipGetLastError();
+}
+
+hipError_t hcUpMix(hipStream_t s, const void *lo, const void *w, const void *xn,
+                   float *out, void *out16, int64_t T, int64_t hc, int64_t E,
+                   int64_t lowRank) {
+  if (!mixes(hc, E, lowRank))
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcUpMixKernel, dim3(tiles(E, 32), tiles(T, kRows)),
+                     dim3(kThreads), 0, s, static_cast<const _Float16 *>(lo),
+                     static_cast<const uint8_t *>(w),
+                     static_cast<const _Float16 *>(xn), out,
+                     static_cast<_Float16 *>(out16), static_cast<int>(T),
+                     static_cast<int>(lowRank), static_cast<int>(E));
+  return hipGetLastError();
+}
+
+} // namespace hipep::gguf::dense

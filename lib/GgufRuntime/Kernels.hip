@@ -716,8 +716,8 @@ __global__ void gdnPrepareKernel(const float *conv, const float *ba,
 
 __global__ void gatedRmsNormKernel(const void *x, bool xF16, const float *z,
                                    int64_t zTokenStride, const float *w,
-                                   float *out, int64_t H, int64_t D,
-                                   float eps) {
+                                   void *out, bool outF16, int64_t H,
+                                   int64_t D, float eps) {
   __shared__ float scratch[32];
   const int64_t row = blockIdx.x; // t * H + h
   const int64_t t = row / H;
@@ -732,8 +732,13 @@ __global__ void gatedRmsNormKernel(const void *x, bool xF16, const float *z,
     sum += xv(d) * xv(d);
   sum = blockSum(sum, scratch);
   const float scale = rsqrtf(sum / static_cast<float>(D) + eps);
-  for (int64_t d = threadIdx.x; d < D; d += blockDim.x)
-    out[row * D + d] = xv(d) * scale * w[d] * sigmoidf(zr[d]);
+  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+    const float y = xv(d) * scale * w[d] * sigmoidf(zr[d]);
+    if (outF16)
+      static_cast<__half *>(out)[row * D + d] = __float2half(y);
+    else
+      static_cast<float *>(out)[row * D + d] = y;
+  }
 }
 
 __global__ void headNormRopeKernel(const float *src, int64_t srcTokenStride,
@@ -793,15 +798,21 @@ __global__ void causalMaskKernel(__half *mask, int64_t T, int64_t cap,
 
 __global__ void sigmoidGateMulKernel(const float *x, const float *gate,
                                      int64_t gateTokenStride,
-                                     int64_t gateHeadStride, float *out,
-                                     int64_t T, int64_t H, int64_t D) {
+                                     int64_t gateHeadStride, void *out,
+                                     bool outF16, int64_t T, int64_t H,
+                                     int64_t D) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= T * H * D)
     return;
   const int64_t d = i % D;
   const int64_t h = (i / D) % H;
   const int64_t t = i / (H * D);
-  out[i] = x[i] * sigmoidf(gate[t * gateTokenStride + h * gateHeadStride + d]);
+  const float y =
+      x[i] * sigmoidf(gate[t * gateTokenStride + h * gateHeadStride + d]);
+  if (outF16)
+    static_cast<__half *>(out)[i] = __float2half(y);
+  else
+    static_cast<float *>(out)[i] = y;
 }
 
 __global__ void pleGateKernel(const float *keyn, const float *queryn,
@@ -1022,12 +1033,13 @@ hipError_t gdnPrepare(hipStream_t s, const float *conv, const float *ba,
 }
 
 hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const float *z,
-                        int64_t zTokenStride, const float *w, float *out,
-                        int64_t T, int64_t H, int64_t D, float eps) {
+                        int64_t zTokenStride, const float *w, void *out,
+                        bool outF16, int64_t T, int64_t H, int64_t D,
+                        float eps) {
   (void)hipGetLastError();
   hipLaunchKernelGGL(gatedRmsNormKernel, dim3(static_cast<unsigned>(T * H)),
-                     dim3(128), 0, s, x, xF16, z, zTokenStride, w, out, H, D,
-                     eps);
+                     dim3(128), 0, s, x, xF16, z, zTokenStride, w, out, outF16,
+                     H, D, eps);
   return launched();
 }
 
@@ -1080,11 +1092,12 @@ hipError_t causalMask(hipStream_t s, void *mask, int64_t T, int64_t cap,
 
 hipError_t sigmoidGateMul(hipStream_t s, const float *x, const float *gate,
                           int64_t gateTokenStride, int64_t gateHeadStride,
-                          float *out, int64_t T, int64_t H, int64_t D) {
+                          void *out, bool outF16, int64_t T, int64_t H,
+                          int64_t D) {
   (void)hipGetLastError();
   hipLaunchKernelGGL(sigmoidGateMulKernel, dim3(blocksFor(T * H * D)),
                      dim3(kBlock), 0, s, x, gate, gateTokenStride,
-                     gateHeadStride, out, T, H, D);
+                     gateHeadStride, out, outF16, T, H, D);
   return launched();
 }
 

@@ -32,7 +32,7 @@ library and the HIP runtime on the path.
 ```bash
 hipep-gguf info     -m model-00001-of-00002.gguf
 hipep-gguf generate -m model.gguf --tokens 760,6722,314 [-n 32] [-c 4096]
-hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3]
+hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-b N] [--prompt ids.txt]
 hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]
 ```
 
@@ -42,10 +42,24 @@ wrote (the tokens are in the file, so no tokenizer is involved) and compares
 this runtime's against them as `llama-perplexity --kl-divergence` does; `-b`
 sets the micro-batch, so `-b 1` checks the one-token path.
 
+`bench` prefills made-up token ids, or the first `-p` ids of `--prompt`, a
+text file of decimal ids as `llama-tokenize --ids` prints: what sparse
+attention selects, and so its cost, follows the tokens, and real text selects
+far more alike from token to token than made-up ids do. Without `-b` the
+prompt is one micro-batch. A larger micro-batch reads the expert weights
+fewer times a token and is faster for it, at the cost of activation buffers
+that grow with it.
+
 | Environment | |
 |---|---|
 | `HIPEP_GGUF_GRAPH=0` | launch the one-token step's kernels each step instead of replaying its HIP graph |
 | `HIPEP_GGUF_PROFILE=1` | time each stage on the device (event pairs; no graph); `bench` prints a prefill and a decode breakdown |
+| `HIPEP_GGUF_PROFILE=2` | the same breakdown with the stream synchronized at both ends of a stage and the stage timed on the host |
+
+Event pairs cost almost nothing, but the device works ahead of them: a stage
+that ends in a large write is charged little, and the next one pays for the
+lines it evicts. Mode 2 attributes the time to the stage that caused it, for
+a few percent more in total, and is the one to decide by.
 
 ## Layout
 
@@ -57,6 +71,9 @@ sets the micro-batch, so `-b 1` checks the one-token path.
 | `Ops` | products by a weight: packed blocks by the K-quant kernels (MMVQ for up to 8 rows, MMQ for more), dense F32/F16/BF16 by the runtime's own GEMV or tiled kernel |
 | `Kernels` | the runtime's own kernels (`Kernels.h` lists them) |
 | `Moe` | the routed experts of many tokens, grouped by expert (`Moe.h`) |
+| `Dense` | products of many tokens by a dense weight and the hyper-connection mixer built on them (`Dense.h`) |
+| `WmmaProduct.h` | the device code `Moe` and `Dense` share: a block of rows staged through shared memory against weight rows dequantized in registers |
+| `Qsa` | sparse attention: pooled keys, scores, selection and the attention kernel (`Qsa.h`) |
 
 ## The forward pass
 
@@ -92,8 +109,9 @@ token scores its visible pools, a radix select keeps the budget's best as a
 bitmap (equal scores from the lowest pool up, so that the selection repeats
 from run to run: scores of exactly zero tie often), and a WMMA kernel attends
 over the union of two consecutive tokens' selections and tails, masked per
-token, reading the caches in place. A micro-batch whose tokens see at most
-the budget's pools runs the dense kernel, which computes the same. The gated
+token, reading the caches in place (see below). A micro-batch whose tokens
+see at most the budget's pools runs the dense kernel, which computes the
+same. The gated
 delta rule runs on `hip_gated_delta_net` (chunked over F16 rows for many
 tokens); its value heads are reordered at load into that kernel's q/k
 pairing.
@@ -127,13 +145,72 @@ The hidden and projected rows are binary16, saturated; the layer's input and
 output stay binary32. Other expert formats, other devices than gfx11 and
 smaller micro-batches keep the K-quant kernels' paths.
 
-## Limits
+### Dense products of many tokens
 
+For 32 tokens or more every other product takes the same block (`Dense.h`,
+`WmmaProduct.h`): the rows are binary16 - the mixers, the gated norms and the
+shared expert write them so - and a lane dequantizes its Q8_0, F32 or BF16
+weight row as it goes. Nothing is quantized to Q8_1 and no F32 copy of the
+rows is read.
+
+Memory decides the rest. Data a kernel reads again while it is near (a few
+tens of megabytes) costs a fraction of what a pass through memory does, and a
+stage that follows a large write pays for evicting it. So:
+
+- Blocks run in the grid's x order, and a pass along x reads one operand
+  whole. A product gives that pass to the rows and their results while these
+  stay near, so the weight is read once, and to the weight otherwise.
+- A mixer runs with the post-mix before it, a few hundred rows at a time:
+  add the block's output to the streams, norm them, the low-rank product, the
+  gate product and the mix. The normed streams of that many rows are read
+  three times while they are near and never reach memory; only the streams
+  themselves pass through it, once.
+- The low-rank product has few weight rows and many K values, so whole-K
+  blocks of a few hundred rows would be few and long. It is cut along K into
+  blocks whose partial sums meet in memory, which fills the device; the
+  columns past the low rank (the streams' injection weights) are four dot
+  products a token, computed apart rather than as a third tile of weight
+  rows.
+- The head computes logits 512 rows at a time, and the dense attention's
+  mask holds only the rows that kernel can be asked for, so neither grows
+  with the micro-batch.
+
+### Sparse attention kernels
+
+The scores are one WMMA product: a wave keeps eight tokens' indexer queries
+in registers and walks the pooled keys sixteen at a time; queries and pooled
+keys are binary16.
+
+The attention kernel gives a pair of consecutive tokens (their eight query
+heads of one KV head are a 16-row tile) a workgroup of two waves and four
+pools, sixteen keys, a step:
+
+- Wave 0 keeps the queries in registers and makes a step's probabilities.
+  The keys are operand A, loaded in place from the cache, and the queries
+  operand B, so a lane holds one query row against eight keys and the online
+  softmax of a row stays in its two lanes.
+- Wave 1 keeps the output in registers and multiplies the previous step's
+  probabilities by the values. It reads them from a second, pool-major value
+  cache laid out as operand B wants them (sixteen keys of one value column
+  are four pools' 8-byte groups), which `qsa::poolValues` keeps beside the
+  token-major one the dense kernel reads.
+- A step crosses between the waves in shared memory: two buffers, one
+  barrier a step. Each wave has its registers to itself, so nothing spills
+  in the loop, and neither keys nor values are staged.
+
+The union of a pair's selections is about a quarter larger than one
+selection on text. More tokens a workgroup would share more loads but
+multiply every token by a larger union; a pair is where the two balance.
+
+## Limits
 - One sequence at a time; token ids in and logits out (no tokenizer yet).
-- The QSA kernel needs gfx11 (wave32 WMMA) and Qwen4's shapes (D 256, 8
-  query heads a KV head, pools of 4); a one-token step's sparse attention
-  runs two workgroups.
+- The QSA kernels need gfx11 (wave32 WMMA) and Qwen4's shapes (D 256, 8
+  query heads a KV head, pools of 4, a budget of at most 519 pools, 4 indexer
+  heads of 128); other devices take scalar kernels for the same shapes. A
+  one-token step's sparse attention runs two workgroups.
 - The grouped expert products need gfx11 as well, expert tensors of Q4_K,
   Q5_K, Q6_K or IQ4_XS (gate and up of one type) and widths that are
-  multiples of 256.
+  multiples of 256. The dense products need gfx11, weights of Q8_0, F32 or
+  BF16 and rows of a multiple of 256 values; the mixer's, four streams.
+- Most activation buffers hold a whole micro-batch, whichever path it takes.
 - The multi-token prediction block is loaded by nothing yet.
