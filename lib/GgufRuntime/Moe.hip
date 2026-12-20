@@ -419,6 +419,16 @@ __global__ void toHalfKernel(const float *x, _Float16 *y, int64_t n) {
     y[i + j] = saturate(x[i + j]);
 }
 
+__global__ void toFloatKernel(const _Float16 *x, float *y, int64_t n) {
+  const int64_t i =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+  if (i >= n)
+    return;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    y[i + j] = static_cast<float>(x[i + j]);
+}
+
 __device__ inline float warpSum(float v) {
   for (int offset = warpSize / 2; offset > 0; offset /= 2)
     v += __shfl_xor(v, offset);
@@ -427,15 +437,16 @@ __device__ inline float warpSum(float v) {
 
 // Block t: a thread eight columns at a time.
 __global__ void __launch_bounds__(kThreads)
-    combineKernel(const float *x, const float *wGate, const _Float16 *projected,
-                  const float *weights, const float *shared, float *out,
+    combineKernel(const _Float16 *x, const float *wGate,
+                  const _Float16 *projected, const float *weights,
+                  const void *shared, bool sharedHalf, void *out, bool outHalf,
                   int64_t E, int kUsed) {
   __shared__ float sums[kThreads / 32];
   const int64_t t = blockIdx.x;
   const int tid = threadIdx.x;
   float dot = 0.0f;
   for (int64_t e = tid; e < E; e += kThreads)
-    dot += x[t * E + e] * wGate[e];
+    dot += static_cast<float>(x[t * E + e]) * wGate[e];
   dot = warpSum(dot);
   if (tid % 32 == 0)
     sums[tid / 32] = dot;
@@ -456,9 +467,19 @@ __global__ void __launch_bounds__(kThreads)
       for (int j = 0; j < 8; ++j)
         acc[j] += w * static_cast<float>(v[j]);
     }
+    const int64_t at = t * E + c;
 #pragma unroll
-    for (int j = 0; j < 8; ++j)
-      out[t * E + c + j] = acc[j] + shared[t * E + c + j] * g;
+    for (int j = 0; j < 8; ++j) {
+      const float sh =
+          sharedHalf
+              ? static_cast<float>(static_cast<const _Float16 *>(shared)[at + j])
+              : static_cast<const float *>(shared)[at + j];
+      const float y = acc[j] + sh * g;
+      if (outHalf)
+        static_cast<_Float16 *>(out)[at + j] = saturate(y);
+      else
+        static_cast<float *>(out)[at + j] = y;
+    }
   }
 }
 
@@ -515,6 +536,17 @@ hipError_t toHalf(hipStream_t s, const float *x, void *y, int64_t n) {
       toHalfKernel,
       dim3(static_cast<unsigned>((n / 8 + kThreads - 1) / kThreads)),
       dim3(kThreads), 0, s, x, static_cast<_Float16 *>(y), n);
+  return hipGetLastError();
+}
+
+hipError_t toFloat(hipStream_t s, const void *x, float *y, int64_t n) {
+  if (n % 8 != 0)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(
+      toFloatKernel,
+      dim3(static_cast<unsigned>((n / 8 + kThreads - 1) / kThreads)),
+      dim3(kThreads), 0, s, static_cast<const _Float16 *>(x), y, n);
   return hipGetLastError();
 }
 
@@ -594,17 +626,18 @@ hipError_t down(hipStream_t s, const void *hidden, const void *w, uint32_t type,
   return hipGetLastError();
 }
 
-hipError_t combine(hipStream_t s, const float *x, const float *wGate,
+hipError_t combine(hipStream_t s, const void *x, const float *wGate,
                    const void *projected, const float *weights,
-                   const float *shared, float *out, int64_t T, int64_t kUsed,
-                   int64_t E) {
+                   const void *shared, bool sharedHalf, void *out, bool outHalf,
+                   int64_t T, int64_t kUsed, int64_t E) {
   if (E % 8 != 0)
     return hipErrorInvalidValue;
   (void)hipGetLastError();
   hipLaunchKernelGGL(combineKernel, dim3(static_cast<unsigned>(T)),
-                     dim3(kThreads), 0, s, x, wGate,
-                     static_cast<const _Float16 *>(projected), weights, shared,
-                     out, E, static_cast<int>(kUsed));
+                     dim3(kThreads), 0, s, static_cast<const _Float16 *>(x),
+                     wGate, static_cast<const _Float16 *>(projected), weights,
+                     shared, sharedHalf, out, outHalf, E,
+                     static_cast<int>(kUsed));
   return hipGetLastError();
 }
 

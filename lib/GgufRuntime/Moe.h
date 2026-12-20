@@ -38,6 +38,8 @@ int64_t recordValues(int64_t T, int64_t kUsed, int64_t nExpert);
 
 // y [n] binary16 = x [n], saturated; n a multiple of 8.
 hipError_t toHalf(hipStream_t s, const float *x, void *y, int64_t n);
+// y [n] = x [n] binary16; n a multiple of 8.
+hipError_t toFloat(hipStream_t s, const void *x, float *y, int64_t n);
 
 // From ids [T, kUsed]: rows [nExpert, rowStride], each expert's routes in
 // ascending order, counts [nExpert], and the records behind their count.
@@ -59,11 +61,13 @@ hipError_t down(hipStream_t s, const void *hidden, const void *w, uint32_t type,
                 int64_t rowStride);
 
 // out [T, E] from projected [T * kUsed, E] binary16, weights [T, kUsed], the
-// shared expert's output shared [T, E] and its gate wGate [E] over x [T, E].
-hipError_t combine(hipStream_t s, const float *x, const float *wGate,
+// shared expert's output shared [T, E] and its gate wGate [E] over x [T, E]
+// binary16. shared and out are binary16 when sharedHalf and outHalf, else
+// F32.
+hipError_t combine(hipStream_t s, const void *x, const float *wGate,
                    const void *projected, const float *weights,
-                   const float *shared, float *out, int64_t T, int64_t kUsed,
-                   int64_t E);
+                   const void *shared, bool sharedHalf, void *out, bool outHalf,
+                   int64_t T, int64_t kUsed, int64_t E);
 
 } // namespace hipep::gguf::moe
 

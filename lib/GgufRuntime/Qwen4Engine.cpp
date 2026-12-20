@@ -40,6 +40,9 @@ constexpr int64_t kChunkedRuleTokens = 16;
 constexpr int64_t kGroupedMoeTokens = 32;
 // Rows a half mixer takes at a time (Qwen4Engine::mixAfterBlock).
 constexpr int64_t kMixerRows = 384;
+// Rows the gated delta rule takes at a time between its projections
+// (Qwen4Engine::gatedDeltaRule); whole chunks of the chunked rule.
+constexpr int64_t kRuleRows = 1024;
 // Rows of logits the head computes at a time.
 constexpr int64_t kLogitRows = 512;
 
@@ -69,7 +72,7 @@ hipEvent_t Qwen4Engine::profileEvent() {
 
 Qwen4Engine::ProfileScope::ProfileScope(Qwen4Engine &e, const char *n)
     : engine(e), name(n) {
-  if (!engine.profile_)
+  if (!engine.profile_ || !name)
     return;
   if (engine.profileSync_) {
     HIPEP_HIP(hipStreamSynchronize(engine.stream_));
@@ -81,7 +84,7 @@ Qwen4Engine::ProfileScope::ProfileScope(Qwen4Engine &e, const char *n)
 }
 
 Qwen4Engine::ProfileScope::~ProfileScope() {
-  if (!engine.profile_)
+  if (!engine.profile_ || !name)
     return;
   if (engine.profileSync_) {
     (void)hipStreamSynchronize(engine.stream_);
@@ -277,10 +280,15 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     moeCounts_ = alloc<int32_t>(hp_.nExpert);
     moeRecords_ = alloc<int32_t>(moe::recordValues(B, kUsed, hp_.nExpert));
     xn16_ = alloc<uint16_t>(B * hcE);
+    resUnit_ = alloc<uint16_t>(B * hcE);
+    resScale_ = alloc<float>(B * hc);
     lo16_ = alloc<uint16_t>(B * hp_.hcLowRank);
     hcPart_ = alloc<float>(
         dense::hcDownScratch(std::min(B, kMixerRows), hcE, hp_.hcLowRank));
     y16_ = alloc<uint16_t>(B * std::max(Hv * Ds, hp_.nHead * D));
+    qkvz16_ = alloc<uint16_t>(B * qkvzWidth);
+    blk16_ = alloc<uint16_t>(B * E);
+    shDown16_ = alloc<uint16_t>(B * E);
     sh16_ = alloc<uint16_t>(B * hp_.nFfShexp);
     if (hp_.pleLayer >= 0)
       pleEmb16_ = alloc<uint16_t>(B * hp_.pleHeads * hp_.pleHeadDim);
@@ -432,9 +440,43 @@ void Qwen4Engine::halfMixRows(const Tensor &downInject, const Tensor &up,
   HIPEP_HIP(dense::hcDown(stream_, xn, downInject.data, lo16_,
                           injw ? injw + t0 * hc : nullptr, hcPart_, n, hc * E,
                           downInject.ne[1], lr, 1.0f / static_cast<float>(hc)));
-  HIPEP_HIP(dense::hcUpMix(stream_, lo16_, up.data, xn, out + t0 * E,
-                           static_cast<uint16_t *>(cur16_) + t0 * E, n, hc, E,
-                           lr));
+  HIPEP_HIP(
+      dense::hcUpMix(stream_, lo16_, up.data, xn, out ? out + t0 * E : nullptr,
+                     static_cast<uint16_t *>(cur16_) + t0 * E, n, hc, E, lr));
+}
+
+void Qwen4Engine::streamsToFloat(int64_t T) {
+  if (!resHalf_)
+    return;
+  HIPEP_PROFILE("hc.streams");
+  HIPEP_HIP(dense::streamRows(stream_, resUnit_, resScale_, res_, T, hp_.hc,
+                              hp_.nEmbd));
+  resHalf_ = false;
+}
+
+void Qwen4Engine::blockProduct(const float *act, const void *act16,
+                               const Tensor &w, int64_t T) {
+  blkHalf_ = blk16_ && act16 && dense::reads(w.type, w.ne[0]);
+  if (blkHalf_)
+    HIPEP_HIP(dense::product(stream_, act16, w.data, w.type, blk16_,
+                             /*outHalf=*/true, T, w.ne[1], w.ne[0]));
+  else
+    product(act, act16, nullptr, w, blk_, T);
+}
+
+void Qwen4Engine::blockToFloat(int64_t T) {
+  if (!blkHalf_)
+    return;
+  HIPEP_HIP(moe::toFloat(stream_, blk16_, blk_, T * hp_.nEmbd));
+  blkHalf_ = false;
+}
+
+const float *Qwen4Engine::curFloat(int64_t T) {
+  if (!curFloat_) {
+    HIPEP_HIP(moe::toFloat(stream_, cur16_, cur_, T * hp_.nEmbd));
+    curFloat_ = true;
+  }
+  return cur_;
 }
 
 void Qwen4Engine::hcMix(const float *res, const Tensor &norm,
@@ -451,6 +493,8 @@ void Qwen4Engine::hcMix(const float *res, const Tensor &norm,
       HIPEP_HIP(moe::toHalf(stream_, xn_, xn16_, T * hc * E));
   }
   curHalf_ = false;
+  if (out == cur_)
+    curFloat_ = true;
   if (half) {
     HIPEP_PROFILE("hc.mix");
     for (int64_t t0 = 0; t0 < T; t0 += kMixerRows)
@@ -494,6 +538,8 @@ void Qwen4Engine::mixAfterBlock(const Tensor &norm, const Tensor &downInject,
   const int64_t E = hp_.nEmbd, hc = hp_.hc;
   const float *gamma = static_cast<const float *>(norm.data);
   if (!halfMixer(downInject, up, T)) {
+    streamsToFloat(T);
+    blockToFloat(T);
     {
       HIPEP_PROFILE("hc.postmix");
       HIPEP_HIP(kernels::hcPostMixNorm(stream_, res_, blk_, injw_, gamma, xn_,
@@ -504,16 +550,23 @@ void Qwen4Engine::mixAfterBlock(const Tensor &norm, const Tensor &downInject,
   }
   // kMixerRows at a time through the post-mix and both products: the normed
   // streams of that many rows are read again while they are near, and only
-  // the streams themselves pass through memory.
+  // the streams themselves pass through memory, as unit rows.
   HIPEP_PROFILE("hc.chain");
+  uint16_t *unit = static_cast<uint16_t *>(resUnit_);
+  const uint16_t *blk16 = static_cast<const uint16_t *>(blk16_);
   for (int64_t t0 = 0; t0 < T; t0 += kMixerRows) {
     const int64_t n = std::min(kMixerRows, T - t0);
-    HIPEP_HIP(dense::postMixNorm(stream_, res_ + t0 * hc * E, blk_ + t0 * E,
-                                 injw_ + t0 * hc, gamma, xn16_, n, hc, E,
-                                 hp_.rmsEps));
-    halfMixRows(downInject, up, 0, t0, n, cur_, injw_);
+    HIPEP_HIP(dense::postMixNorm(
+        stream_, resHalf_ ? nullptr : res_ + t0 * hc * E, unit + t0 * hc * E,
+        resScale_ + t0 * hc,
+        blkHalf_ ? static_cast<const void *>(blk16 + t0 * E)
+                 : static_cast<const void *>(blk_ + t0 * E),
+        blkHalf_, injw_ + t0 * hc, gamma, xn16_, n, hc, E, hp_.rmsEps));
+    halfMixRows(downInject, up, 0, t0, n, nullptr, injw_);
   }
+  resHalf_ = true;
   curHalf_ = true;
+  curFloat_ = false;
 }
 
 bool Qwen4Engine::halfRows(const Tensor &w, int64_t T) const {
@@ -523,11 +576,11 @@ bool Qwen4Engine::halfRows(const Tensor &w, int64_t T) const {
 void Qwen4Engine::product(const float *act, const void *act16, const void *q8,
                           const Tensor &w, float *out, int64_t T) {
   if (act16 && dense::reads(w.type, w.ne[0])) {
-    HIPEP_HIP(dense::product(stream_, act16, w.data, w.type, out, T, w.ne[1],
-                             w.ne[0]));
+    HIPEP_HIP(dense::product(stream_, act16, w.data, w.type, out,
+                             /*outHalf=*/false, T, w.ne[1], w.ne[0]));
     return;
   }
-  ops_->matmul(act, q8, w, out, T);
+  ops_->matmul(act == cur_ ? curFloat(T) : act, q8, w, out, T);
 }
 
 void Qwen4Engine::ple(const Qwen4Layer &L, int64_t T) {
@@ -567,7 +620,7 @@ const void *Qwen4Engine::quantizeCur(int64_t T) {
   // (more rows) packs its own.
   if (T > 8)
     return nullptr;
-  ops_->quantize(cur_, curQ8_, T, hp_.nEmbd);
+  ops_->quantize(curFloat(T), curQ8_, T, hp_.nEmbd);
   return curQ8_;
 }
 
@@ -575,53 +628,90 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
   const int64_t Hk = hp_.ssmGroups, Hv = hp_.ssmDtRank, D = hp_.ssmState;
   const int64_t convChannels = 2 * Hk * D + Hv * D;
   const int64_t width = L.qkvGate.ne[1];
-  {
-    HIPEP_PROFILE("gdn.proj");
-    const void *q8 = quantizeCur(T);
-    product(cur_, curHalf(), q8, L.qkvGate, qkvz_, T);
-    product(cur_, curHalf(), q8, L.betaAlpha, ba_, T);
-  }
   // Many tokens take the chunked rule, which reads F16 rows; a few the
   // recurrent one in F32. Both keep the state in F32, in one layout.
   const bool chunked = T >= kChunkedRuleTokens;
-  const int64_t window = hp_.ssmConv - 1;
-  {
-    HIPEP_PROFILE("gdn.conv");
-    const float *w = static_cast<const float *>(L.conv1d.data);
-    void *convOut = chunked ? conv16_ : static_cast<void *>(conv_);
-    if (T >= window)
-      HIPEP_HIP(kernels::causalConvSiluTokens(
-          stream_, qkvz_, width, convState_[slot], w, convOut, chunked, T,
-          convChannels, hp_.ssmConv, 1));
-    else
-      HIPEP_HIP(kernels::causalConvSilu(stream_, qkvz_, width, convState_[slot],
-                                        w, conv_, T, convChannels, hp_.ssmConv,
-                                        1));
-    HIPEP_HIP(kernels::splitGates(stream_, ba_, decay_, betaRaw_, T, Hv));
-  }
-  {
-    HIPEP_PROFILE("gdn.rule");
-    float *state = ssmState_[slot];
-    HIPEP_KERNEL(hip_gated_delta_net(
-        stream_, chunked ? conv16_ : static_cast<void *>(conv_), decay_,
-        betaRaw_, nullptr, state, static_cast<const float *>(L.ssmALog.data),
-        static_cast<const float *>(L.ssmDt.data),
-        chunked ? gdnOut16_ : static_cast<void *>(gdnOut_), state, T, 1, Hk, Hv,
-        D, D, 1.0f / std::sqrt(static_cast<float>(D)), chunked ? 2 : 4, 0, 0,
-        nullptr));
-  }
   const bool half = halfRows(L.ssmOut, T);
+  // The fused projection of many tokens is written as F16 too: the
+  // convolution and the gate read it once each, from memory.
+  const bool halfProj = qkvz16_ && chunked && curHalf_ &&
+                        convChannels % 8 == 0 &&
+                        dense::reads(L.qkvGate.type, L.qkvGate.ne[0]);
+  const uint16_t *qkvz16 = static_cast<const uint16_t *>(qkvz16_);
   {
-    HIPEP_PROFILE("gdn.norm");
+    HIPEP_PROFILE("gdn.proj");
+    const void *q8 = quantizeCur(T);
+    if (halfProj)
+      HIPEP_HIP(dense::product(stream_, cur16_, L.qkvGate.data, L.qkvGate.type,
+                               qkvz16_, /*outHalf=*/true, T, width,
+                               L.qkvGate.ne[0]));
+    else
+      product(cur_, curHalf(), q8, L.qkvGate, qkvz_, T);
+    product(cur_, curHalf(), q8, L.betaAlpha, ba_, T);
+  }
+  const int64_t window = hp_.ssmConv - 1;
+  // Rows t0..t0 + n through the convolution, the rule and the gated norm.
+  // The convolution's and the rule's outputs are those rows' only, at the
+  // front of their buffers.
+  auto rows = [&](int64_t t0, int64_t n, bool stages) {
+    {
+      HIPEP_PROFILE(stages ? "gdn.conv" : nullptr);
+      const float *w = static_cast<const float *>(L.conv1d.data);
+      const float *in = qkvz_ + t0 * width;
+      void *convOut = chunked ? conv16_ : static_cast<void *>(conv_);
+      if (n >= window)
+        HIPEP_HIP(kernels::causalConvSiluTokens(
+            stream_,
+            halfProj ? static_cast<const void *>(qkvz16 + t0 * width) : in,
+            halfProj, width, convState_[slot], w, convOut, chunked, n,
+            convChannels, hp_.ssmConv, 1));
+      else
+        HIPEP_HIP(kernels::causalConvSilu(stream_, in, width, convState_[slot],
+                                          w, conv_, n, convChannels,
+                                          hp_.ssmConv, 1));
+    }
+    {
+      HIPEP_PROFILE(stages ? "gdn.rule" : nullptr);
+      float *state = ssmState_[slot];
+      HIPEP_KERNEL(hip_gated_delta_net(
+          stream_, chunked ? conv16_ : static_cast<void *>(conv_),
+          decay_ + t0 * Hv, betaRaw_ + t0 * Hv, nullptr, state,
+          static_cast<const float *>(L.ssmALog.data),
+          static_cast<const float *>(L.ssmDt.data),
+          chunked ? gdnOut16_ : static_cast<void *>(gdnOut_), state, n, 1, Hk,
+          Hv, D, D, 1.0f / std::sqrt(static_cast<float>(D)), chunked ? 2 : 4, 0,
+          0, nullptr));
+    }
+    HIPEP_PROFILE(stages ? "gdn.norm" : nullptr);
     // z: the last Hv*D columns of the fused projection.
+    void *y =
+        half ? static_cast<void *>(static_cast<uint16_t *>(y16_) + t0 * Hv * D)
+             : static_cast<void *>(y_ + t0 * Hv * D);
+    const int64_t zAt = t0 * width + convChannels;
     HIPEP_HIP(kernels::gatedRmsNorm(
         stream_, chunked ? gdnOut16_ : static_cast<const void *>(gdnOut_),
-        chunked, qkvz_ + convChannels, width,
-        static_cast<const float *>(L.ssmNorm.data),
-        half ? y16_ : static_cast<void *>(y_), half, T, Hv, D, hp_.rmsEps));
+        chunked,
+        halfProj ? static_cast<const void *>(qkvz16 + zAt)
+                 : static_cast<const void *>(qkvz_ + zAt),
+        halfProj, width, static_cast<const float *>(L.ssmNorm.data), y, half, n,
+        Hv, D, hp_.rmsEps));
+  };
+  HIPEP_HIP(kernels::splitGates(stream_, ba_, decay_, betaRaw_, T, Hv));
+  if (T < 2 * kRuleRows) {
+    rows(0, T, /*stages=*/true);
+  } else {
+    // kRuleRows at a time, so the rule reads the convolution's output, and
+    // the norm the rule's, while they are near; the last step takes what is
+    // left. The steps are whole chunks of the rule: it runs as over all T.
+    HIPEP_PROFILE("gdn.chain");
+    for (int64_t t0 = 0; t0 < T;) {
+      const int64_t n = T - t0 < 2 * kRuleRows ? T - t0 : kRuleRows;
+      rows(t0, n, /*stages=*/false);
+      t0 += n;
+    }
   }
   HIPEP_PROFILE("gdn.out");
-  product(y_, half ? y16_ : nullptr, nullptr, L.ssmOut, blk_, T);
+  blockProduct(y_, half ? y16_ : nullptr, L.ssmOut, T);
 }
 
 void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
@@ -686,7 +776,7 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
   HIPEP_HIP(kernels::sigmoidGateMul(
       stream_, attnOut_, qfull_ + D, H * D * 2, D * 2,
       half ? y16_ : static_cast<void *>(y_), half, T, H, D));
-  product(y_, half ? y16_ : nullptr, nullptr, L.wo, blk_, T);
+  blockProduct(y_, half ? y16_ : nullptr, L.wo, T);
 }
 
 void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
@@ -752,7 +842,7 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
       HIPEP_HIP(moe::group(stream_, ids_, moeRows_, moeCounts_, moeRecords_, T,
                            kUsed, hp_.nExpert, options_.maxBatch));
     else
-      ops_->quantize(cur_, curQ8_, T, E);
+      ops_->quantize(curFloat(T), curQ8_, T, E);
   }
   const int gateFormat = formatOf(L.gateExps), upFormat = formatOf(L.upExps);
   const int downFormat = formatOf(L.downExps);
@@ -814,13 +904,22 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
     }
   }
 
+  // The grouped combine reads the shared expert's output as binary16.
+  const bool sharedDense = curHalf_ && L.gateShexp.type == L.upShexp.type &&
+                           dense::reads(L.gateShexp.type, E) &&
+                           halfRows(L.downShexp, T);
+  const bool sharedHalf = sharedDense && grouped && shDown16_;
   {
     HIPEP_PROFILE("moe.shared");
-    if (curHalf_ && L.gateShexp.type == L.upShexp.type &&
-        dense::reads(L.gateShexp.type, E) && halfRows(L.downShexp, T)) {
+    if (sharedDense) {
       HIPEP_HIP(dense::swiglu(stream_, cur16_, L.gateShexp.data, L.upShexp.data,
                               L.gateShexp.type, sh16_, T, Fs, E));
-      product(nullptr, sh16_, nullptr, L.downShexp, shDown_, T);
+      if (sharedHalf)
+        HIPEP_HIP(dense::product(stream_, sh16_, L.downShexp.data,
+                                 L.downShexp.type, shDown16_, /*outHalf=*/true,
+                                 T, E, Fs));
+      else
+        product(nullptr, sh16_, nullptr, L.downShexp, shDown_, T);
     } else {
       if (T <= 8) {
         HIPEP_KERNEL(hip_kquant_swiglu_q8_1(
@@ -828,8 +927,8 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
             1, formatOf(L.gateShexp), formatOf(L.upShexp), HIP_KQUANT_GLU_SILU,
             shGate_, static_cast<size_t>(T * Fs) * sizeof(float)));
       } else {
-        ops_->matmul(cur_, L.gateShexp, shGate_, T);
-        ops_->matmul(cur_, L.upShexp, shUp_, T);
+        ops_->matmul(curFloat(T), L.gateShexp, shGate_, T);
+        ops_->matmul(curFloat(T), L.upShexp, shUp_, T);
         HIPEP_KERNEL(hip_kquant_glu_f32(stream_, shGate_, shUp_, shUp_, T * Fs,
                                         HIP_KQUANT_GLU_SILU));
       }
@@ -838,12 +937,15 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
   }
   HIPEP_PROFILE("moe.combine");
   const float *sharedGate = static_cast<const float *>(L.gateInpShexp.data);
+  blkHalf_ = grouped && blk16_;
   if (grouped) {
-    HIPEP_HIP(moe::combine(stream_, cur_, sharedGate, moeProjected16_,
-                           routeWeights_, shDown_, blk_, T, kUsed, E));
+    HIPEP_HIP(moe::combine(
+        stream_, cur16_, sharedGate, moeProjected16_, routeWeights_,
+        sharedHalf ? shDown16_ : static_cast<const void *>(shDown_), sharedHalf,
+        blkHalf_ ? blk16_ : static_cast<void *>(blk_), blkHalf_, T, kUsed, E));
   } else {
-    HIPEP_HIP(kernels::sharedExpertCombine(stream_, cur_, sharedGate, moeOut_,
-                                           shDown_, blk_, T, E));
+    HIPEP_HIP(kernels::sharedExpertCombine(stream_, curFloat(T), sharedGate,
+                                           moeOut_, shDown_, blk_, T, E));
   }
 }
 
@@ -905,6 +1007,9 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
         stream_, model_.tokEmbd.data, tokens_, cur_, T, model_.tokEmbd.ne[1], E,
         formatOf(model_.tokEmbd), ops_->errorFlag()));
     HIPEP_HIP(kernels::repeatStreams(stream_, cur_, res_, T, hc, E));
+    resHalf_ = false;
+    curFloat_ = true;
+    blkHalf_ = false;
   }
 
   if (hp_.pleLayer >= 0) {
@@ -921,10 +1026,14 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
   bool mixed = false; // the layer's first mixer ran with the post-mix before it
   for (size_t il = 0; il < layers.size(); ++il) {
     const Qwen4Layer &L = layers[il];
-    if (L.ple)
+    if (L.ple) {
+      streamsToFloat(T);
       ple(L, T);
-    if (!mixed)
+    }
+    if (!mixed) {
+      streamsToFloat(T);
       hcMix(res_, L.hcAttnNorm, L.hcAttnDownInject, L.hcAttnUp, cur_, injw_, T);
+    }
     if (L.recurrent)
       gatedDeltaRule(L, slot_[il], T);
     else
@@ -937,6 +1046,8 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
       mixAfterBlock(next->hcAttnNorm, next->hcAttnDownInject, next->hcAttnUp,
                     T);
     } else {
+      streamsToFloat(T);
+      blockToFloat(T);
       HIPEP_PROFILE("hc.postmix");
       HIPEP_HIP(kernels::hcPostMix(stream_, res_, blk_, injw_, T, hc, E));
     }
@@ -944,6 +1055,8 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
 
   // The final mixer is the output norm; only the rows asked for go on, as
   // many at a time as logits_ holds.
+  if (logitsFrom < T)
+    streamsToFloat(T);
   for (int64_t r = logitsFrom; r < T; r += logitRows_) {
     const int64_t n = std::min(logitRows_, T - r);
     hcMix(res_ + r * hcE, model_.headNorm, model_.headDown, model_.headUp, cur_,

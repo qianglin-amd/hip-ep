@@ -27,9 +27,10 @@ bool reads(uint32_t wType, int64_t K);
 bool mixes(int64_t hc, int64_t E, int64_t lowRank);
 
 // out [T, N] = act [T, K] * w^T for a weight w [N, K] that reads() holds for;
-// act is binary16, out F32.
+// act is binary16, out binary16 (saturated) when outHalf, else F32.
 hipError_t product(hipStream_t s, const void *act, const void *w,
-                   uint32_t wType, float *out, int64_t T, int64_t N, int64_t K);
+                   uint32_t wType, void *out, bool outHalf, int64_t T,
+                   int64_t N, int64_t K);
 
 // hidden [T, F] = SiLU(act gate^T) * (act up^T) for weights gate and up
 // [F, K] of one type that reads() holds for; act and hidden are binary16.
@@ -37,12 +38,23 @@ hipError_t swiglu(hipStream_t s, const void *act, const void *gate,
                   const void *up, uint32_t wType, void *hidden, int64_t T,
                   int64_t F, int64_t K);
 
-// res [T, hc, E] += block [T, E] * injw [T, hc], then the grouped RMSNorm of
-// the new streams (gain row s of gamma [hc, E] for stream s) as binary16 into
-// xn [T, hc, E].
-hipError_t postMixNorm(hipStream_t s, float *res, const float *block,
+// The streams of many tokens pass through memory at every block, so between
+// the mixers they are kept in half the bytes: `unit` [T, hc, E], each
+// stream's row over its RMS in binary16, and `scale` [T, hc], the RMS.
+//
+// streams += block [T, E] * injw [T, hc], then the grouped RMSNorm of the new
+// streams (gain row s of gamma [hc, E] for stream s) as binary16 into
+// xn [T, hc, E]. The streams are read from res [T, hc, E] (F32), or from unit
+// and scale when res is null, and written to unit and scale; block is
+// binary16 when blockHalf, else F32.
+hipError_t postMixNorm(hipStream_t s, const float *res, void *unit,
+                       float *scale, const void *block, bool blockHalf,
                        const float *injw, const float *gamma, void *xn,
                        int64_t T, int64_t hc, int64_t E, float eps);
+
+// res [T, hc, E] = unit * scale.
+hipError_t streamRows(hipStream_t s, const void *unit, const float *scale,
+                      float *res, int64_t T, int64_t hc, int64_t E);
 
 // A mixer's low-rank product: column c of xn [T, K] * w^T, w [N, K] Q8_0,
 // times `scale`, is SiLU'd into lo [T, lowRank] (binary16) for c < lowRank and
@@ -54,8 +66,9 @@ hipError_t hcDown(hipStream_t s, const void *xn, const void *w, void *lo,
                   int64_t lowRank, float scale);
 
 // A mixer's gate and stream mix: gate [T, hc * E] = lo [T, lowRank] * w^T for
-// w [hc * E, lowRank] Q8_0, never stored; out [T, E] = mean over the streams
-// of xn * sigmoid(gate), as F32 and as binary16 (out16).
+// w [hc * E, lowRank] Q8_0, never stored; the mean over the streams of
+// xn * sigmoid(gate) is written as binary16 to out16 [T, E] and, unless out
+// is null, as F32 to out.
 hipError_t hcUpMix(hipStream_t s, const void *lo, const void *w, const void *xn,
                    float *out, void *out16, int64_t T, int64_t hc, int64_t E,
                    int64_t lowRank);

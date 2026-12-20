@@ -655,15 +655,55 @@ __global__ void causalConvSiluTokensKernel(const float *x, int64_t xStride,
     static_cast<float *>(out)[i] = y;
 }
 
-__global__ void convStateFromInputsKernel(const float *x, int64_t xStride,
-                                          float *state, int64_t T, int64_t C,
-                                          int64_t S) {
+// The same outputs from F16 rows into F16 rows, a thread eight channels of a
+// token (C a multiple of 8): the rows pass through memory in half the bytes
+// and sixteen at a time.
+__global__ void causalConvSiluHalfKernel(const __half *x, int64_t xStride,
+                                         const float *state, const float *w,
+                                         __half *out, int64_t T, int64_t C,
+                                         int64_t K, int64_t dilation) {
+  const int64_t i =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+  if (i >= T * C)
+    return;
+  const int64_t t = i / C;
+  const int64_t c = i % C;
+  const int64_t S = (K - 1) * dilation;
+  float acc[8] = {};
+  for (int64_t j = 0; j < K; ++j) {
+    const int64_t v = t + j * dilation; // virtual position in [state | x]
+    float xv[8];
+    if (v < S) {
+      __builtin_memcpy(xv, state + v * C + c, sizeof(xv));
+    } else {
+      __half h[8];
+      __builtin_memcpy(h, x + (v - S) * xStride + c, sizeof(h));
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        xv[e] = __half2float(h[e]);
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      acc[e] += w[(c + e) * K + j] * xv[e];
+  }
+  __half y[8];
+#pragma unroll
+  for (int e = 0; e < 8; ++e)
+    y[e] = __float2half(siluf(acc[e]));
+  __builtin_memcpy(out + i, y, sizeof(y));
+}
+
+__global__ void convStateFromInputsKernel(const void *x, bool xF16,
+                                          int64_t xStride, float *state,
+                                          int64_t T, int64_t C, int64_t S) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= S * C)
     return;
   const int64_t r = i / C;
   const int64_t c = i % C;
-  state[i] = x[(T - S + r) * xStride + c];
+  const int64_t at = (T - S + r) * xStride + c;
+  state[i] = xF16 ? __half2float(static_cast<const __half *>(x)[at])
+                  : static_cast<const float *>(x)[at];
 }
 
 __global__ void splitGatesKernel(const float *ba, float *decay, float *beta,
@@ -714,10 +754,10 @@ __global__ void gdnPrepareKernel(const float *conv, const float *ba,
   }
 }
 
-__global__ void gatedRmsNormKernel(const void *x, bool xF16, const float *z,
-                                   int64_t zTokenStride, const float *w,
-                                   void *out, bool outF16, int64_t H,
-                                   int64_t D, float eps) {
+__global__ void gatedRmsNormKernel(const void *x, bool xF16, const void *z,
+                                   bool zF16, int64_t zTokenStride,
+                                   const float *w, void *out, bool outF16,
+                                   int64_t H, int64_t D, float eps) {
   __shared__ float scratch[32];
   const int64_t row = blockIdx.x; // t * H + h
   const int64_t t = row / H;
@@ -726,14 +766,18 @@ __global__ void gatedRmsNormKernel(const void *x, bool xF16, const float *z,
     return xF16 ? __half2float(static_cast<const __half *>(x)[row * D + d])
                 : static_cast<const float *>(x)[row * D + d];
   };
-  const float *zr = z + t * zTokenStride + h * D;
+  const int64_t zAt = t * zTokenStride + h * D;
+  auto zv = [&](int64_t d) {
+    return zF16 ? __half2float(static_cast<const __half *>(z)[zAt + d])
+                : static_cast<const float *>(z)[zAt + d];
+  };
   float sum = 0.0f;
   for (int64_t d = threadIdx.x; d < D; d += blockDim.x)
     sum += xv(d) * xv(d);
   sum = blockSum(sum, scratch);
   const float scale = rsqrtf(sum / static_cast<float>(D) + eps);
   for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
-    const float y = xv(d) * scale * w[d] * sigmoidf(zr[d]);
+    const float y = xv(d) * scale * w[d] * sigmoidf(zv(d));
     if (outF16)
       static_cast<__half *>(out)[row * D + d] = __float2half(y);
     else
@@ -1032,31 +1076,37 @@ hipError_t gdnPrepare(hipStream_t s, const float *conv, const float *ba,
   return launched();
 }
 
-hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const float *z,
-                        int64_t zTokenStride, const float *w, void *out,
-                        bool outF16, int64_t T, int64_t H, int64_t D,
+hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const void *z,
+                        bool zF16, int64_t zTokenStride, const float *w,
+                        void *out, bool outF16, int64_t T, int64_t H, int64_t D,
                         float eps) {
   (void)hipGetLastError();
   hipLaunchKernelGGL(gatedRmsNormKernel, dim3(static_cast<unsigned>(T * H)),
-                     dim3(128), 0, s, x, xF16, z, zTokenStride, w, out, outF16,
-                     H, D, eps);
+                     dim3(128), 0, s, x, xF16, z, zF16, zTokenStride, w, out,
+                     outF16, H, D, eps);
   return launched();
 }
 
-hipError_t causalConvSiluTokens(hipStream_t s, const float *x, int64_t xStride,
-                                float *state, const float *w, void *out,
-                                bool outF16, int64_t T, int64_t C, int64_t K,
-                                int64_t dilation) {
+hipError_t causalConvSiluTokens(hipStream_t s, const void *x, bool xF16,
+                                int64_t xStride, float *state, const float *w,
+                                void *out, bool outF16, int64_t T, int64_t C,
+                                int64_t K, int64_t dilation) {
   const int64_t S = (K - 1) * dilation;
-  if (T < S)
+  if (T < S || (xF16 && (!outF16 || C % 8 != 0)))
     return hipErrorInvalidValue;
   (void)hipGetLastError();
-  hipLaunchKernelGGL(causalConvSiluTokensKernel, dim3(blocksFor(T * C)),
-                     dim3(kBlock), 0, s, x, xStride, state, w, out, outF16, T,
-                     C, K, dilation);
+  if (xF16)
+    hipLaunchKernelGGL(causalConvSiluHalfKernel, dim3(blocksFor(T * C / 8)),
+                       dim3(kBlock), 0, s, static_cast<const __half *>(x),
+                       xStride, state, w, static_cast<__half *>(out), T, C, K,
+                       dilation);
+  else
+    hipLaunchKernelGGL(causalConvSiluTokensKernel, dim3(blocksFor(T * C)),
+                       dim3(kBlock), 0, s, static_cast<const float *>(x),
+                       xStride, state, w, out, outF16, T, C, K, dilation);
   // Stream order: the outputs have read the old state before it is replaced.
   hipLaunchKernelGGL(convStateFromInputsKernel, dim3(blocksFor(S * C)),
-                     dim3(kBlock), 0, s, x, xStride, state, T, C, S);
+                     dim3(kBlock), 0, s, x, xF16, xStride, state, T, C, S);
   return launched();
 }
 

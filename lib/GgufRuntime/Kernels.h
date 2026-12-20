@@ -92,12 +92,13 @@ hipError_t causalConvSilu(hipStream_t s, const float *x, int64_t xStride,
                           float *state, const float *w, float *out, int64_t T,
                           int64_t C, int64_t K, int64_t dilation);
 
-// The same convolution with a thread per output (t, c), for T >= (K - 1) *
-// dilation (the new state is then the last inputs alone); out is F32 or F16.
-hipError_t causalConvSiluTokens(hipStream_t s, const float *x, int64_t xStride,
-                                float *state, const float *w, void *out,
-                                bool outF16, int64_t T, int64_t C, int64_t K,
-                                int64_t dilation);
+// The same convolution over all tokens at once, for T >= (K - 1) * dilation
+// (the new state is then the last inputs alone); x and out are F32 or F16,
+// x's rows xStride values apart. F16 x needs F16 out and C a multiple of 8.
+hipError_t causalConvSiluTokens(hipStream_t s, const void *x, bool xF16,
+                                int64_t xStride, float *state, const float *w,
+                                void *out, bool outF16, int64_t T, int64_t C,
+                                int64_t K, int64_t dilation);
 
 // The beta|alpha projections [T, 2*Hv] split into decay (alpha) and beta
 // [T, Hv], each contiguous, as hip_gated_delta_net reads them.
@@ -113,11 +114,11 @@ hipError_t gdnPrepare(hipStream_t s, const float *conv, const float *ba,
                       float *k, float *v, float *gate, float *beta, int64_t T,
                       int64_t Hk, int64_t Hv, int64_t D, float eps);
 
-// out [T, H, D] = RMSNorm(x) * w * sigmoid(z), x and out F32 or F16, z's
-// tokens zTokenStride floats apart (heads D apart).
-hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const float *z,
-                        int64_t zTokenStride, const float *w, void *out,
-                        bool outF16, int64_t T, int64_t H, int64_t D,
+// out [T, H, D] = RMSNorm(x) * w * sigmoid(z); x, z and out F32 or F16, z's
+// tokens zTokenStride values apart (heads D apart).
+hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const void *z,
+                        bool zF16, int64_t zTokenStride, const float *w,
+                        void *out, bool outF16, int64_t T, int64_t H, int64_t D,
                         float eps);
 
 // Heads of D values (token t, head h at src + t * srcTokenStride +

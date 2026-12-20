@@ -56,6 +56,7 @@ public:
   void printProfile();
 
 private:
+  // Times a stage; a null name times nothing (a stage inside a timed loop).
   struct ProfileScope {
     ProfileScope(Qwen4Engine &engine, const char *name);
     ~ProfileScope();
@@ -88,7 +89,7 @@ private:
   // binary16 (xn16_).
   bool halfMixer(const Tensor &downInject, const Tensor &up, int64_t T) const;
   // Rows t0..t0 + n of a halfMixer, whose normed streams are rows xnRow.. of
-  // xn16_: out and cur16_ rows t0.., injw rows t0.. when not null.
+  // xn16_: cur16_ rows t0.., and out and injw rows t0.. when not null.
   void halfMixRows(const Tensor &downInject, const Tensor &up, int64_t xnRow,
                    int64_t t0, int64_t n, float *out, float *injw);
   // A hyper-connection mixer; `normed`: the streams' grouped norm is already
@@ -96,15 +97,29 @@ private:
   void hcMix(const float *res, const Tensor &norm, const Tensor &downInject,
              const Tensor &up, float *out, float *injw, int64_t T,
              bool normed = false);
-  // The post-mix of the block just computed (res_ += blk_ * injw_) and the
-  // mixer after it (into cur_ and injw_), which reads the new streams' norm.
+  // The post-mix of the block just computed (streams += blk_ * injw_) and the
+  // mixer after it (into injw_ and cur_ or cur16_), which reads the new
+  // streams' norm. A halfMixer leaves the streams in resUnit_ and resScale_.
   void mixAfterBlock(const Tensor &norm, const Tensor &downInject,
                      const Tensor &up, int64_t T);
+  // res_ holding the streams: written from resUnit_ and resScale_ where the
+  // last mixer left them there.
+  void streamsToFloat(int64_t T);
+  // cur_ holding the last mix: written from cur16_ where the last mixer wrote
+  // only that.
+  const float *curFloat(int64_t T);
   // out [T, N] = act * w^T. `act16`, when not null, is act as binary16:
   // Dense.h's product takes it where it reads the weight. Otherwise
   // Ops::matmul, `q8` as there.
   void product(const float *act, const void *act16, const void *q8,
                const Tensor &w, float *out, int64_t T);
+  // The block's output, act * w^T, into blk_, or, where Dense.h's product
+  // takes act16, into blk16_.
+  void blockProduct(const float *act, const void *act16, const Tensor &w,
+                    int64_t T);
+  // blk_ holding the block's output: written from blk16_ where the block
+  // wrote only that.
+  void blockToFloat(int64_t T);
   // cur16_ where it holds cur_, or null.
   const void *curHalf() const { return curHalf_ ? cur16_ : nullptr; }
   // Whether the rows a product of T tokens by `w` reads are written as
@@ -215,9 +230,22 @@ private:
   void *xn16_ = nullptr, *lo16_ = nullptr;
   float *hcPart_ = nullptr;
   bool curHalf_ = false;
+  // Whether cur_ holds the last mix (a mixer fused with a post-mix writes
+  // only cur16_), and the streams as such a mixer keeps them (Dense.h), with
+  // whether they, not res_, hold the streams.
+  bool curFloat_ = true;
+  void *resUnit_ = nullptr;
+  float *resScale_ = nullptr;
+  bool resHalf_ = false;
   // Binary16 rows Dense.h's products read: the attention's or the delta
   // rule's gated output, the shared expert's hidden rows, PLE's embeddings.
   void *y16_ = nullptr, *sh16_ = nullptr, *pleEmb16_ = nullptr;
+  // The delta rule's fused projection of many tokens, binary16.
+  void *qkvz16_ = nullptr;
+  // A block's output and the shared expert's of many tokens, binary16, and
+  // whether blk16_, not blk_, holds the block's output.
+  void *blk16_ = nullptr, *shDown16_ = nullptr;
+  bool blkHalf_ = false;
   int32_t *moeRows_ = nullptr, *moeCounts_ = nullptr, *moeRecords_ = nullptr;
   float *pleEmb_ = nullptr, *pleKey_ = nullptr, *pleValue_ = nullptr,
         *pleQuery_ = nullptr, *pleGated_ = nullptr, *pleConv_ = nullptr;

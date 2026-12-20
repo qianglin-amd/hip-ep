@@ -137,8 +137,8 @@ __device__ __forceinline__ float sigmoid(float x) {
 // A block: 128 rows against weight rows 128 tile.., a wave sixteen of them.
 template <typename Dec>
 __global__ void __launch_bounds__(kThreads)
-    productKernel(const _Float16 *act, const uint8_t *w, float *out, int T,
-                  int K, int N, bool rowsFast) {
+    productKernel(const _Float16 *act, const uint8_t *w, float *out,
+                  _Float16 *out16, int T, int K, int N, bool rowsFast) {
 #if HIPEP_GGUF_WMMA_LAYOUT
   __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
   const Place at(T, rowsFast);
@@ -154,8 +154,13 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int row = 16 * f + 2 * i + at.half;
-      if (row < at.live)
-        out[static_cast<int64_t>(at.row0 + row) * N + n] = acc[f][i];
+      if (row >= at.live)
+        continue;
+      const int64_t to = static_cast<int64_t>(at.row0 + row) * N + n;
+      if (out16)
+        out16[to] = saturate(acc[f][i]);
+      else
+        out[to] = acc[f][i];
     }
   }
 #else
@@ -344,7 +349,8 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       h[i] = saturate(sum[i]);
-    __builtin_memcpy(out + token * E + e, &sum, sizeof(sum));
+    if (out)
+      __builtin_memcpy(out + token * E + e, &sum, sizeof(sum));
     __builtin_memcpy(out16 + token * E + e, &h, sizeof(h));
   }
 #else
@@ -353,20 +359,37 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 // Block (t, s): one stream's row, a thread eight values of it, kept in
-// registers between the add and the norm.
-__global__ void postMixNormKernel(float *res, const float *block,
-                                  const float *injw, const float *gamma,
-                                  _Float16 *xn, int hc, int E, float eps) {
+// registers between the add and the norm. The row is read from `res`, or,
+// when that is null, from its unit row and scale, which the block then
+// replaces: every thread has read the scale when the barrier passes.
+__global__ void postMixNormKernel(const float *res, _Float16 *unit,
+                                  float *scale, const void *block,
+                                  bool blockHalf, const float *injw,
+                                  const float *gamma, _Float16 *xn, int hc,
+                                  int E, float eps) {
   __shared__ float sums[32];
   const int64_t ts = blockIdx.x; // t * hc + s
   const int64_t t = ts / hc, s = ts % hc;
   const int tid = threadIdx.x, e = tid * 8;
   Float8 v, b, g;
-  __builtin_memcpy(&v, res + ts * E + e, sizeof(v));
-  __builtin_memcpy(&b, block + t * E + e, sizeof(b));
+  if (res) {
+    __builtin_memcpy(&v, res + ts * E + e, sizeof(v));
+  } else {
+    Half8 u;
+    __builtin_memcpy(&u, unit + ts * E + e, sizeof(u));
+    v = __builtin_convertvector(u, Float8) * scale[ts];
+  }
+  if (blockHalf) {
+    Half8 h;
+    __builtin_memcpy(&h, static_cast<const _Float16 *>(block) + t * E + e,
+                     sizeof(h));
+    b = __builtin_convertvector(h, Float8);
+  } else {
+    __builtin_memcpy(&b, static_cast<const float *>(block) + t * E + e,
+                     sizeof(b));
+  }
   __builtin_memcpy(&g, gamma + s * E + e, sizeof(g));
   v += b * injw[ts];
-  __builtin_memcpy(res + ts * E + e, &v, sizeof(v));
   float sum = 0.0f;
 #pragma unroll
   for (int i = 0; i < 8; ++i)
@@ -380,12 +403,32 @@ __global__ void postMixNormKernel(float *res, const float *block,
   sum = 0.0f;
   for (int wave = 0; wave < static_cast<int>(blockDim.x) / 32; ++wave)
     sum += sums[wave];
-  v *= g * rsqrtf(sum / static_cast<float>(E) + eps);
+  // A unit row's values are at most sqrt(E): binary16 holds them whatever
+  // the stream's magnitude.
+  const float rms = sqrtf(sum / static_cast<float>(E) + eps);
+  v *= 1.0f / rms;
+  const Half8 u = __builtin_convertvector(v, Half8);
+  __builtin_memcpy(unit + ts * E + e, &u, sizeof(u));
+  if (tid == 0)
+    scale[ts] = rms;
+  v *= g;
   Half8 h;
 #pragma unroll
   for (int i = 0; i < 8; ++i)
     h[i] = saturate(v[i]);
   __builtin_memcpy(xn + ts * E + e, &h, sizeof(h));
+}
+
+// Block (t, s): a stream's row from its unit row and scale, a thread eight
+// values of it.
+__global__ void streamRowsKernel(const _Float16 *unit, const float *scale,
+                                 float *res, int E) {
+  const int64_t ts = blockIdx.x;
+  const int e = threadIdx.x * 8;
+  Half8 u;
+  __builtin_memcpy(&u, unit + ts * E + e, sizeof(u));
+  const Float8 v = __builtin_convertvector(u, Float8) * scale[ts];
+  __builtin_memcpy(res + ts * E + e, &v, sizeof(v));
 }
 
 unsigned tiles(int64_t n, int64_t per) {
@@ -397,18 +440,21 @@ unsigned tiles(int64_t n, int64_t per) {
 constexpr int64_t kNearBytes = int64_t{32} << 20;
 
 template <typename Dec>
-void launchProduct(hipStream_t s, const void *act, const void *w, float *out,
-                   int64_t T, int64_t N, int64_t K) {
+void launchProduct(hipStream_t s, const void *act, const void *w, void *out,
+                   bool outHalf, int64_t T, int64_t N, int64_t K) {
   // Blocks run in the grid's x order, so each pass along x reads the whole
   // of one operand. The rows and their results take that pass while they
   // stay near, and the weight is then read once; otherwise the weight does.
-  const bool rowsFast = T * (2 * K + 4 * N) <= kNearBytes;
+  const bool rowsFast = T * (2 * K + (outHalf ? 2 : 4) * N) <= kNearBytes;
   const unsigned nt = tiles(N, kRows), rt = tiles(T, kRows);
   hipLaunchKernelGGL(productKernel<Dec>,
                      rowsFast ? dim3(rt, nt) : dim3(nt, rt), dim3(kThreads), 0,
                      s, static_cast<const _Float16 *>(act),
-                     static_cast<const uint8_t *>(w), out, static_cast<int>(T),
-                     static_cast<int>(K), static_cast<int>(N), rowsFast);
+                     static_cast<const uint8_t *>(w),
+                     outHalf ? nullptr : static_cast<float *>(out),
+                     outHalf ? static_cast<_Float16 *>(out) : nullptr,
+                     static_cast<int>(T), static_cast<int>(K),
+                     static_cast<int>(N), rowsFast);
 }
 
 template <typename Dec>
@@ -438,17 +484,17 @@ bool mixes(int64_t hc, int64_t E, int64_t lowRank) {
 }
 
 hipError_t product(hipStream_t s, const void *act, const void *w,
-                   uint32_t wType, float *out, int64_t T, int64_t N,
-                   int64_t K) {
+                   uint32_t wType, void *out, bool outHalf, int64_t T,
+                   int64_t N, int64_t K) {
   if (!reads(wType, K))
     return hipErrorInvalidValue;
   (void)hipGetLastError();
   if (wType == kQ8_0)
-    launchProduct<Q80>(s, act, w, out, T, N, K);
+    launchProduct<Q80>(s, act, w, out, outHalf, T, N, K);
   else if (wType == kF32)
-    launchProduct<F32>(s, act, w, out, T, N, K);
+    launchProduct<F32>(s, act, w, out, outHalf, T, N, K);
   else
-    launchProduct<Bf16>(s, act, w, out, T, N, K);
+    launchProduct<Bf16>(s, act, w, out, outHalf, T, N, K);
   return hipGetLastError();
 }
 
@@ -467,16 +513,30 @@ hipError_t swiglu(hipStream_t s, const void *act, const void *gate,
   return hipGetLastError();
 }
 
-hipError_t postMixNorm(hipStream_t s, float *res, const float *block,
+hipError_t postMixNorm(hipStream_t s, const float *res, void *unit,
+                       float *scale, const void *block, bool blockHalf,
                        const float *injw, const float *gamma, void *xn,
                        int64_t T, int64_t hc, int64_t E, float eps) {
   if (E % 256 != 0 || E > 8192)
     return hipErrorInvalidValue;
   (void)hipGetLastError();
   hipLaunchKernelGGL(postMixNormKernel, dim3(static_cast<unsigned>(T * hc)),
-                     dim3(static_cast<unsigned>(E / 8)), 0, s, res, block, injw,
-                     gamma, static_cast<_Float16 *>(xn), static_cast<int>(hc),
-                     static_cast<int>(E), eps);
+                     dim3(static_cast<unsigned>(E / 8)), 0, s, res,
+                     static_cast<_Float16 *>(unit), scale, block, blockHalf,
+                     injw, gamma, static_cast<_Float16 *>(xn),
+                     static_cast<int>(hc), static_cast<int>(E), eps);
+  return hipGetLastError();
+}
+
+hipError_t streamRows(hipStream_t s, const void *unit, const float *scale,
+                      float *res, int64_t T, int64_t hc, int64_t E) {
+  if (E % 256 != 0 || E > 8192)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(streamRowsKernel, dim3(static_cast<unsigned>(T * hc)),
+                     dim3(static_cast<unsigned>(E / 8)), 0, s,
+                     static_cast<const _Float16 *>(unit), scale, res,
+                     static_cast<int>(E));
   return hipGetLastError();
 }
 

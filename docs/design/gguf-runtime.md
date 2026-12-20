@@ -141,9 +141,10 @@ Two points the kernel depends on:
   and the stage barrier waits on shared memory only, so those loads stay in
   flight across it.
 
-The hidden and projected rows are binary16, saturated; the layer's input and
-output stay binary32. Other expert formats, other devices than gfx11 and
-smaller micro-batches keep the K-quant kernels' paths.
+The hidden and projected rows are binary16, saturated, as are the rows the
+experts read and the block's output the combine writes. Other expert
+formats, other devices than gfx11 and smaller micro-batches keep the K-quant
+kernels' paths.
 
 ### Dense products of many tokens
 
@@ -165,6 +166,23 @@ stage that follows a large write pays for evicting it. So:
   gate product and the mix. The normed streams of that many rows are read
   three times while they are near and never reach memory; only the streams
   themselves pass through it, once.
+- The streams are the largest rows a layer moves, and every block reads and
+  writes all of them. Between two such mixers they are kept in half the
+  bytes: each stream's row over its RMS, as binary16, and the RMS. The norm
+  needs that RMS anyway, and a row over its RMS is at most sqrt(E), so the
+  magnitude of a stream never meets binary16's range. A stage that reads the
+  streams as F32 (PLE, the output norm, a mixer of few tokens) has them
+  written back first.
+- What else passes through memory between two stages is binary16 as well:
+  the mix, a block's output, the shared expert's output and the delta rule's
+  fused projection. The F32 copy of the mix or of a block's output is made
+  only for a kernel that reads F32 (a weight type the dense product does not
+  take).
+- The delta rule's convolution, the rule and its gated norm run 1024 rows at
+  a time between the two projections, so the rule reads the convolution's
+  output, and the norm the rule's, while they are near. The steps are whole
+  chunks of the chunked rule, which therefore computes what it would over
+  the micro-batch at once.
 - The low-rank product has few weight rows and many K values, so whole-K
   blocks of a few hundred rows would be few and long. It is cut along K into
   blocks whose partial sums meet in memory, which fills the device; the
