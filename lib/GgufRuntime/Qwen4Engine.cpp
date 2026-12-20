@@ -262,10 +262,12 @@ Qwen4Engine::~Qwen4Engine() {
     (void)hipStreamSynchronize(stream_);
   for (hipEvent_t e : profileEvents_)
     (void)hipEventDestroy(e);
-  if (graphExec_)
-    (void)hipGraphExecDestroy(graphExec_);
-  if (graph_)
-    (void)hipGraphDestroy(graph_);
+  for (int v = 0; v < 2; ++v) {
+    if (graphExec_[v])
+      (void)hipGraphExecDestroy(graphExec_[v]);
+    if (graph_[v])
+      (void)hipGraphDestroy(graph_[v]);
+  }
   for (void *p : {static_cast<void *>(stagePos_), static_cast<void *>(stageTokens_),
                   static_cast<void *>(stagePle_)})
     if (p)
@@ -518,11 +520,11 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
   }
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
   // A micro-batch whose every token sees at most the budget's pools attends
-  // to every cell before it: the dense kernel computes exactly that. A step
-  // captured as a graph cannot tell, so it always selects.
+  // to every cell before it: the dense kernel computes exactly that. A
+  // one-token step's variant was chosen by forward() (stepSelects_).
   const bool select =
-      qsa_ && (oneToken ||
-               (pos0 + T) / hp_.indexerKpool > qsaBudget_);
+      qsa_ && (oneToken ? stepSelects_
+                        : (pos0 + T) / hp_.indexerKpool > qsaBudget_);
   if (qsa_)
     indexer(L, slot, T, select);
   if (select) {
@@ -688,20 +690,23 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
   }
 
   const bool wantLogits = logitsHost && logitsFrom < T;
+  // A one-token step selects once its token sees more pools than the budget.
+  stepSelects_ = qsa_ && (position_ + 1) / hp_.indexerKpool > qsaBudget_;
   if (T == 1 && wantLogits && useGraph_) {
-    // The first step runs eagerly, so lazily initialized kernels set up before
-    // the capture; later steps replay the graph.
-    if (!graphExec_ && oneTokenSteps_ > 0) {
+    // The first step of a variant runs eagerly, so lazily initialized kernels
+    // set up before its capture; later steps replay its graph.
+    const int v = stepSelects_ ? 1 : 0;
+    if (!graphExec_[v] && oneTokenSteps_[v] > 0) {
       HIPEP_HIP(hipStreamBeginCapture(stream_, hipStreamCaptureModeRelaxed));
       run(1, 0, /*oneToken=*/true);
-      HIPEP_HIP(hipStreamEndCapture(stream_, &graph_));
-      HIPEP_HIP(hipGraphInstantiate(&graphExec_, graph_, nullptr, nullptr, 0));
+      HIPEP_HIP(hipStreamEndCapture(stream_, &graph_[v]));
+      HIPEP_HIP(hipGraphInstantiate(&graphExec_[v], graph_[v], nullptr, nullptr, 0));
     }
-    if (graphExec_)
-      HIPEP_HIP(hipGraphLaunch(graphExec_, stream_));
+    if (graphExec_[v])
+      HIPEP_HIP(hipGraphLaunch(graphExec_[v], stream_));
     else
       run(1, 0, /*oneToken=*/true);
-    ++oneTokenSteps_;
+    ++oneTokenSteps_[v];
   } else {
     run(T, wantLogits ? logitsFrom : T, /*oneToken=*/T == 1);
   }

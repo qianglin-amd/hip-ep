@@ -107,10 +107,14 @@ private:
 
   // The one-token step as a HIP graph (HIPEP_GGUF_GRAPH=0: launched each
   // time), captured at the second step so the first initializes the kernels.
+  // Two graphs: [0] attends densely, [1] selects (QSA); a step takes [1]
+  // once its position sees more pools than the budget, where the dense one
+  // would differ.
   bool useGraph_ = true;
-  int64_t oneTokenSteps_ = 0;
-  hipGraph_t graph_ = nullptr;
-  hipGraphExec_t graphExec_ = nullptr;
+  int64_t oneTokenSteps_[2] = {0, 0};
+  hipGraph_t graph_[2] = {nullptr, nullptr};
+  hipGraphExec_t graphExec_[2] = {nullptr, nullptr};
+  bool stepSelects_ = false; // the one-token step being run or captured
 
   // What a step reads from the host, staged in pinned memory: the position,
   // the tokens and PLE's rows.
