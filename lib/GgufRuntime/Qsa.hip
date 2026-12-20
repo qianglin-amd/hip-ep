@@ -684,6 +684,239 @@ __global__ void __launch_bounds__(128)
 #endif
 }
 
+// Eight tokens a workgroup: 8 waves, 64 rows (8 tokens x R = 8 query heads
+// of one KV head, four 16-row M tiles) over the union of the eight
+// selections and tails. Wave w multiplies M tile w % 4 by the keys over half
+// w / 4 of D (the halves' S partials summed in LDS) and by V over the same
+// half of D. A chunk's keys and values, staged once in LDS, serve all eight
+// tokens, which is what the two-token kernel spends its time re-reading.
+constexpr int kWide = 8;                       // tokens a workgroup
+constexpr int kWideMaxList = kWide * 512 + 16; // the budget's pools, the tails
+
+__global__ void __launch_bounds__(256)
+    attendWideKernel(const float *q, const __half *kCache, const __half *vCache,
+                     const uint32_t *sel, int64_t words, const int64_t *pos,
+                     int64_t T, int64_t H, int64_t G, float scale, float *out) {
+#if !defined(__HIP_DEVICE_COMPILE__) || (HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12)
+  constexpr int D = 256, R = 8, KPOOL = 4, KEYS = 16;
+  __shared__ uint16_t list[kWideMaxList];
+  __shared__ uint8_t picks[kWideMaxList]; // bit j: token j selected the pool
+  __shared__ int32_t counts[256];
+  __shared__ int32_t listSize;
+  __shared__ __align__(16) _Float16 ks[KEYS][D + 8];
+  __shared__ __align__(16) _Float16 vT[D][KEYS + 8];
+  __shared__ float sPart[8][16][16];
+  __shared__ __align__(16) _Float16 pT[4][16][KEYS + 8];
+
+  const int tid = threadIdx.x;
+  const int wave = tid / 32, lane = tid % 32, col = lane % 16, half = lane / 16;
+  const int mt = wave % 4, kh = wave / 4;
+  const int64_t t0 = static_cast<int64_t>(blockIdx.x) * kWide;
+  const int64_t g = blockIdx.y;
+  const int64_t tokens = min<int64_t>(kWide, T - t0);
+  const int64_t rFirst = *pos + t0, rLast = rFirst + tokens - 1;
+  const int64_t P = rLast / KPOOL + 1;
+  const int64_t tailFrom = rFirst / KPOOL;
+  const int64_t nw = (P + 31) / 32;
+
+  {
+    const int64_t per = (nw + 255) / 256;
+    const int64_t w0 = tid * per, w1 = min(w0 + per, nw);
+    auto word = [&](int64_t w, uint32_t *b) {
+      uint32_t u = 0;
+#pragma unroll
+      for (int j = 0; j < kWide; ++j) {
+        b[j] = j < tokens ? sel[(t0 + j) * words + w] : 0u;
+        u |= b[j];
+      }
+      const int64_t base = w * 32;
+      if (base + 31 >= tailFrom)
+        u |= tailFrom <= base ? ~0u : ~0u << (tailFrom - base);
+      if (base + 32 > P)
+        u &= (P - base) >= 32 ? ~0u : (1u << (P - base)) - 1u;
+      return u;
+    };
+    uint32_t b[kWide];
+    int32_t n = 0;
+    for (int64_t w = w0; w < w1; ++w)
+      n += __popc(word(w, b));
+    counts[tid] = n;
+    __syncthreads();
+    for (int offset = 1; offset < 256; offset *= 2) {
+      const int32_t v = tid >= offset ? counts[tid - offset] : 0;
+      __syncthreads();
+      counts[tid] += v;
+      __syncthreads();
+    }
+    int32_t at = counts[tid] - n;
+    for (int64_t w = w0; w < w1; ++w) {
+      uint32_t u = word(w, b);
+      while (u && at < kWideMaxList) {
+        const int bit = __ffs(u) - 1;
+        u &= u - 1;
+        uint8_t pk = 0;
+#pragma unroll
+        for (int j = 0; j < kWide; ++j)
+          pk |= static_cast<uint8_t>(((b[j] >> bit) & 1u) << j);
+        list[at] = static_cast<uint16_t>(w * 32 + bit);
+        picks[at] = pk;
+        ++at;
+      }
+    }
+    if (tid == 255)
+      listSize = min(counts[255], kWideMaxList);
+    __syncthreads();
+  }
+
+  // Q of M tile mt (row = mt * 16 + col: token row / 8, head row % 8), the
+  // eight 16-value k steps of half kh of D.
+  Half16 qa[8];
+  {
+    const int row = mt * 16 + col;
+    const bool live = row / R < tokens;
+    const float *qr = q + ((t0 + row / R) * H + g * R + row % R) * D + kh * 128;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk)
+#pragma unroll
+      for (int i = 0; i < 16; ++i)
+        qa[kk][i] = static_cast<_Float16>(live ? qr[kk * 16 + i] : 0.0f);
+  }
+  int32_t rowR[8], rowNv[8], rowTok[8];
+  bool rowLive[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int row = mt * 16 + 2 * i + half;
+    rowTok[i] = row / R;
+    rowLive[i] = rowTok[i] < tokens;
+    rowR[i] = static_cast<int32_t>(rFirst + rowTok[i]);
+    rowNv[i] = (rowR[i] + 1) / KPOOL;
+  }
+  Float8 o[8] = {};
+  float m[8], l[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    m[i] = -INFINITY;
+    l[i] = 0.0f;
+  }
+  const int64_t rowStride = G * D;
+  auto cellOf = [&](int ki) -> int64_t {
+    const int e = ki / KPOOL;
+    return e < listSize ? static_cast<int64_t>(list[e]) * KPOOL + ki % KPOOL : 0;
+  };
+  // A chunk's loads, a chunk ahead: K row tid / 32's part tid % 32 twice
+  // over (16 keys x 32 parts = 512 = 2 per thread), V for (key pair, part)
+  // slot tid: keys 2kp, 2kp + 1.
+  uint4 kNext[2], vNext[2];
+  auto prefetch = [&](int c) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int slot = tid + j * 256;
+      const int key = slot / 32, part = slot % 32;
+      kNext[j] = reinterpret_cast<const uint4 *>(
+          kCache + cellOf(c * KEYS + key) * rowStride + g * D)[part];
+    }
+    const int kp = tid / 32, part = tid % 32;
+#pragma unroll
+    for (int e = 0; e < 2; ++e)
+      vNext[e] = reinterpret_cast<const uint4 *>(
+          vCache + cellOf(c * KEYS + 2 * kp + e) * rowStride + g * D)[part];
+  };
+  const int chunks = (listSize * KPOOL + KEYS - 1) / KEYS;
+  if (chunks > 0)
+    prefetch(0);
+
+  for (int c = 0; c < chunks; ++c) {
+    __syncthreads(); // the previous chunk's readers of ks, vT, sPart and pT
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int slot = tid + j * 256;
+      *reinterpret_cast<uint4 *>(&ks[slot / 32][(slot % 32) * 8]) = kNext[j];
+    }
+    {
+      const int kp = tid / 32, part = tid % 32;
+      const uint16_t *a = reinterpret_cast<const uint16_t *>(&vNext[0]);
+      const uint16_t *b = reinterpret_cast<const uint16_t *>(&vNext[1]);
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        *reinterpret_cast<uint32_t *>(&vT[part * 8 + e][2 * kp]) =
+            static_cast<uint32_t>(a[e]) | (static_cast<uint32_t>(b[e]) << 16);
+    }
+    __syncthreads();
+    if (c + 1 < chunks)
+      prefetch(c + 1);
+
+    Float8 s = {};
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+      const Half16 kb = *reinterpret_cast<const Half16 *>(&ks[col][kh * 128 + kk * 16]);
+      s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[kk], kb, s);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      sPart[wave][2 * i + half][col] = s[i];
+    __syncthreads();
+
+    const int keyIndex = c * KEYS + col;
+    const int entry = keyIndex / KPOOL;
+    const bool inList = entry < listSize;
+    const int32_t pool = inList ? list[entry] : 0;
+    const int32_t cell = pool * KPOOL + keyIndex % KPOOL;
+    const uint8_t pick = inList ? picks[entry] : 0;
+    float p[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = 2 * i + half;
+      float v = (sPart[mt][r][col] + sPart[mt + 4][r][col]) * scale;
+      const bool keepKey = inList && rowLive[i] && cell <= rowR[i] &&
+                           (pool >= rowNv[i] || ((pick >> rowTok[i]) & 1));
+      v = keepKey ? v : -INFINITY;
+      float mx = v;
+#pragma unroll
+      for (int offset = 8; offset > 0; offset /= 2)
+        mx = fmaxf(mx, __shfl_xor(mx, offset));
+      const float mNew = fmaxf(m[i], mx);
+      const float corr = mNew == -INFINITY ? 1.0f : __expf(m[i] - mNew);
+      p[i] = mNew == -INFINITY ? 0.0f : __expf(v - mNew);
+      float sum = p[i];
+#pragma unroll
+      for (int offset = 8; offset > 0; offset /= 2)
+        sum += __shfl_xor(sum, offset);
+      l[i] = l[i] * corr + sum;
+      m[i] = mNew;
+#pragma unroll
+      for (int n = 0; n < 8; ++n)
+        o[n][i] *= corr;
+    }
+    if (kh == 0) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        pT[mt][2 * i + half][col] = static_cast<_Float16>(p[i]);
+    }
+    __syncthreads();
+    const Half16 pa = *reinterpret_cast<const Half16 *>(&pT[mt][col][0]);
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      const Half16 vb = *reinterpret_cast<const Half16 *>(&vT[kh * 128 + n * 16 + col][0]);
+      o[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, o[n]);
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (!rowLive[i] || l[i] == 0.0f)
+      continue;
+    const int row = mt * 16 + 2 * i + half;
+    float *orow = out + ((t0 + row / R) * H + g * R + row % R) * D + kh * 128;
+    const float inv = 1.0f / l[i];
+#pragma unroll
+    for (int n = 0; n < 8; ++n)
+      orow[n * 16 + col] = o[n][i] * inv;
+  }
+#else
+  __builtin_trap();
+#endif
+}
+
 // gfx11's wave32 WMMA layouts, which attendWmmaKernelEntry assumes.
 bool useWmma() {
   static const bool gfx11 = [] {
@@ -702,11 +935,24 @@ bool useWmma() {
 hipError_t attend(hipStream_t s, const float *q, const void *kCache,
                   const void *vCache, const uint32_t *sel, int64_t words,
                   const int64_t *pos, int64_t T, int64_t H, int64_t G,
-                  int64_t D, int64_t kpool, float scale, float *out) {
+                  int64_t D, int64_t kpool, float scale, float *out,
+                  int64_t visiblePools, int64_t wideBelowPools) {
   if (D != 256 || H / G != 8 || kpool != 4 || H % G != 0)
     return hipErrorInvalidValue;
   constexpr int TT = kAttendRows / 8;
   (void)hipGetLastError();
+  // Eight tokens share keys best while their selections overlap: a step of
+  // many tokens over at most wideBelowPools visible pools. Past that (or a
+  // step of a few) the eight's union outgrows what sharing saves.
+  if (useWmma() && T >= 64 && visiblePools <= wideBelowPools) {
+    hipLaunchKernelGGL(attendWideKernel,
+                       dim3(static_cast<unsigned>(ceilDiv(T, kWide)),
+                            static_cast<unsigned>(G)),
+                       dim3(256), 0, s, q, static_cast<const __half *>(kCache),
+                       static_cast<const __half *>(vCache), sel, words, pos, T,
+                       H, G, scale, out);
+    return hipGetLastError();
+  }
   if (useWmma()) {
     hipLaunchKernelGGL(attendWmmaKernelEntry,
                        dim3(static_cast<unsigned>(ceilDiv(T, 2)),

@@ -529,9 +529,12 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
     indexer(L, slot, T, select);
   if (select) {
     HIPEP_PROFILE("qsa.attend");
+    // Measured crossover: eight tokens a workgroup pays up to four budgets'
+    // pools (about 8K tokens), two past it.
     HIPEP_HIP(qsa::attend(stream_, qrot_, kCache_[slot], vCache_[slot], qsaSel_,
                           qsaWords_, pos_, T, H, G, D, hp_.indexerKpool, scale,
-                          attnOut_));
+                          attnOut_, (pos0 + T) / hp_.indexerKpool,
+                          4 * qsaBudget_));
   } else {
     HIPEP_PROFILE("attn.dense");
     // One token reads the whole cache's window up to the row it wrote (the

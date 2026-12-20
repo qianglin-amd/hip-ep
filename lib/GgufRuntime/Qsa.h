@@ -63,10 +63,13 @@ hipError_t compactTile(hipStream_t s, const uint32_t *sel, int64_t words,
 // read in place from the token-major F16 caches [cells, G, D], into
 // out [T, H, D]. A workgroup takes a few consecutive tokens' query heads of
 // one KV head and walks the union of their selected pools, masking per token.
+// visiblePools bounds the pools any token sees; up to wideBelowPools of them
+// eight tokens share a workgroup.
 hipError_t attend(hipStream_t s, const float *q, const void *kCache,
                   const void *vCache, const uint32_t *sel, int64_t words,
                   const int64_t *pos, int64_t T, int64_t H, int64_t G,
-                  int64_t D, int64_t kpool, float scale, float *out);
+                  int64_t D, int64_t kpool, float scale, float *out,
+                  int64_t visiblePools, int64_t wideBelowPools);
 
 } // namespace hipep::gguf::qsa
 
