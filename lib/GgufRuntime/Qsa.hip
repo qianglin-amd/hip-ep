@@ -457,8 +457,8 @@ __global__ void __launch_bounds__(128)
   __shared__ int32_t counts[128];
   __shared__ int32_t listSize;
   __shared__ float sPart[4][16][16];
-  __shared__ _Float16 vT[D][KEYS + 8];
-  __shared__ _Float16 pT[16][KEYS + 8];
+  __shared__ __align__(16) _Float16 vT[D][KEYS + 8];
+  __shared__ __align__(16) _Float16 pT[16][KEYS + 8];
 
   const int tid = threadIdx.x;
   const int wave = tid / 32, lane = tid % 32, col = lane % 16, half = lane / 16;
@@ -548,7 +548,50 @@ __global__ void __launch_bounds__(128)
   const int64_t rowStride = G * D;
 
   const int chunks = (listSize * KPOOL + KEYS - 1) / KEYS;
+  // The cell of key `ki` of the list (cell 0, finite and masked, past it).
+  auto cellOf = [&](int ki) -> int64_t {
+    const int e = ki / KPOOL;
+    return e < listSize ? static_cast<int64_t>(list[e]) * KPOOL + ki % KPOOL : 0;
+  };
+  // A chunk's loads, issued a chunk ahead: this lane's key's four 16-value
+  // slices of the wave's D range, and V for two (key pair, part) slots - keys
+  // 2kp, 2kp+1, values part*8.. - so the transposed stores pair the keys.
+  Half16 kNext[4];
+  uint4 vNext[2][2];
+  auto prefetch = [&](int c) {
+    const int64_t kc = cellOf(c * KEYS + col);
+    const __half *kr = kCache + kc * rowStride + g * D + wave * 64;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk)
+      kNext[kk] = *reinterpret_cast<const Half16 *>(kr + kk * 16);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int slot = tid + j * 128;
+      const int kp = slot / (D / 8), part = slot % (D / 8);
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int64_t vc = cellOf(c * KEYS + 2 * kp + e);
+        vNext[j][e] = reinterpret_cast<const uint4 *>(vCache + vc * rowStride + g * D)[part];
+      }
+    }
+  };
+  if (chunks > 0)
+    prefetch(0);
+
   for (int c = 0; c < chunks; ++c) {
+    Half16 kCur[4];
+    uint4 vCur[2][2];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk)
+      kCur[kk] = kNext[kk];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e)
+        vCur[j][e] = vNext[j][e];
+    if (c + 1 < chunks)
+      prefetch(c + 1);
+
     // This lane's key (column): cell of entry (c * 16 + col) / 4.
     const int keyIndex = c * KEYS + col;
     const int entry = keyIndex / KPOOL;
@@ -558,30 +601,24 @@ __global__ void __launch_bounds__(128)
     const uint8_t pick = inList ? picks[entry] : 0;
 
     Float8 s = {};
-    {
-      const __half *kr = kCache + cell * rowStride + g * D + wave * 64;
 #pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
-        const Half16 kb = *reinterpret_cast<const Half16 *>(kr + kk * 16);
-        s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[kk], kb, s);
-      }
-    }
+    for (int kk = 0; kk < 4; ++kk)
+      s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[kk], kCur[kk], s);
     __syncthreads(); // the previous chunk's readers of sPart, vT and pT
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       sPart[wave][2 * i + half][col] = s[i];
-    // V of the chunk, transposed: vT[d][key].
-    for (int i = tid; i < KEYS * (D / 8); i += 128) {
-      const int key = i / (D / 8);
-      const int part = i % (D / 8);
-      const int ki = c * KEYS + key;
-      const int e = ki / KPOOL;
-      const int64_t vc = (e < listSize ? static_cast<int64_t>(list[e]) : 0) * KPOOL + ki % KPOOL;
-      const uint4 raw = reinterpret_cast<const uint4 *>(vCache + vc * rowStride + g * D)[part];
-      const _Float16 *h8 = reinterpret_cast<const _Float16 *>(&raw);
+    // V of the chunk, transposed: vT[d][key], two keys a 32-bit store.
 #pragma unroll
-      for (int j = 0; j < 8; ++j)
-        vT[part * 8 + j][key] = h8[j];
+    for (int j = 0; j < 2; ++j) {
+      const int slot = tid + j * 128;
+      const int kp = slot / (D / 8), part = slot % (D / 8);
+      const uint16_t *a = reinterpret_cast<const uint16_t *>(&vCur[j][0]);
+      const uint16_t *b = reinterpret_cast<const uint16_t *>(&vCur[j][1]);
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        *reinterpret_cast<uint32_t *>(&vT[part * 8 + e][2 * kp]) =
+            static_cast<uint32_t>(a[e]) | (static_cast<uint32_t>(b[e]) << 16);
     }
     __syncthreads();
 
@@ -619,18 +656,13 @@ __global__ void __launch_bounds__(128)
         pT[2 * i + half][col] = static_cast<_Float16>(p[i]);
     }
     __syncthreads();
-    // P (rows x keys) as an A fragment, V's columns as B fragments.
-    Half16 pa;
-#pragma unroll
-    for (int k = 0; k < 16; ++k)
-      pa[k] = pT[col][k];
+    // P (rows x keys) as an A fragment, V's columns as B fragments; LDS rows
+    // are 48 bytes, so each fragment is two 16-byte reads.
+    const Half16 pa = *reinterpret_cast<const Half16 *>(&pT[col][0]);
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
       const int d = wave * 64 + n * 16 + col;
-      Half16 vb;
-#pragma unroll
-      for (int k = 0; k < 16; ++k)
-        vb[k] = vT[d][k];
+      const Half16 vb = *reinterpret_cast<const Half16 *>(&vT[d][0]);
       o[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, o[n]);
     }
   }
