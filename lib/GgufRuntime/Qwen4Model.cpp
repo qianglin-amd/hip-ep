@@ -62,7 +62,8 @@ void uploadShard(const uint8_t *src, uint64_t bytes, void *dst) {
   }
   uint64_t offset = 0;
   for (int i = 0; offset < bytes; i ^= 1) {
-    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunk, bytes - offset));
+    const size_t n =
+        static_cast<size_t>(std::min<uint64_t>(kChunk, bytes - offset));
     HIPEP_HIP(hipEventSynchronize(done[i]));
     std::memcpy(staging[i], src + offset, n);
     HIPEP_HIP(hipMemcpyAsync(static_cast<uint8_t *>(dst) + offset, staging[i],
@@ -111,7 +112,8 @@ void permuteColumnHeads(const Tensor &t, int64_t heads, int64_t headWidth,
   if (headWidth % traits->blockElements != 0 || heads * headWidth != t.ne[0])
     throw std::runtime_error("ssm_out's blocks do not split at value heads");
   const uint64_t headBytes =
-      static_cast<uint64_t>(headWidth / traits->blockElements) * traits->blockBytes;
+      static_cast<uint64_t>(headWidth / traits->blockElements) *
+      traits->blockBytes;
   const uint64_t rowBytes = heads * headBytes;
   const int64_t rows = t.ne[1];
   std::vector<uint8_t> data(rows * rowBytes), row(rowBytes);
@@ -150,7 +152,8 @@ Tensor Qwen4Model::bind(const std::string &name, bool required) {
     return {};
   }
   Tensor t;
-  t.data = static_cast<const uint8_t *>(shardMemory_[info->shard]) + info->offset;
+  t.data =
+      static_cast<const uint8_t *>(shardMemory_[info->shard]) + info->offset;
   t.type = info->type;
   std::copy(info->ne, info->ne + 4, t.ne);
   t.bytes = info->bytes;
@@ -227,7 +230,8 @@ std::unique_ptr<Qwen4Model> Qwen4Model::load(const std::string &path,
       throw std::runtime_error("the PLE metadata is incomplete");
   }
 
-  std::vector<int64_t> recurrent = f.getIntArray(p + "attention.recurrent_layers");
+  std::vector<int64_t> recurrent =
+      f.getIntArray(p + "attention.recurrent_layers");
   const int64_t interval = f.getInt(p + "full_attention_interval", 4);
   hp.recurrent.resize(hp.nLayer);
   for (int64_t i = 0; i < hp.nLayer; ++i)

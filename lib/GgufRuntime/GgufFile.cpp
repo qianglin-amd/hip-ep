@@ -399,7 +399,8 @@ bool GgufFile::parse(int shardIndex, bool primary) {
   for (size_t i = first; i < tensors_.size(); ++i) {
     const TensorInfo &t = tensors_[i];
     if (shard.dataOffset + t.offset + t.bytes > shard.file->size())
-      throw std::runtime_error("tensor " + t.name + " is past the end of its file");
+      throw std::runtime_error("tensor " + t.name +
+                               " is past the end of its file");
   }
   return true;
 }

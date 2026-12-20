@@ -36,7 +36,7 @@ namespace hipep::gguf {
     int hipep_status_ = static_cast<int>(call);                                \
     if (hipep_status_ != 0)                                                    \
       ::hipep::gguf::hipFail(#call, __FILE__, __LINE__,                        \
-                             "status " + std::to_string(hipep_status_));      \
+                             "status " + std::to_string(hipep_status_));       \
   } while (0)
 
 #endif // HIPEP_GGUF_HIPCHECK_H

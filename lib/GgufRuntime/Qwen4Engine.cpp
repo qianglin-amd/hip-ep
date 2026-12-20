@@ -154,7 +154,8 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   int64_t qkvzWidth = 0, loWidth = 0;
   int64_t recurrent = 0, attention = 0;
   for (const Qwen4Layer &L : model.layers()) {
-    loWidth = std::max({loWidth, L.hcAttnDownInject.ne[1], L.hcFfnDownInject.ne[1]});
+    loWidth =
+        std::max({loWidth, L.hcAttnDownInject.ne[1], L.hcFfnDownInject.ne[1]});
     if (L.recurrent) {
       qkvzWidth = std::max(qkvzWidth, L.qkvGate.ne[1]);
       slot_.push_back(recurrent++);
@@ -164,7 +165,8 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   }
   loWidth = std::max(loWidth, model.headDown.ne[1]);
 
-  ops_ = std::make_unique<Ops>(stream_, B, std::max({hcE, hp_.ssmInner, hp_.nHead * D, E}));
+  ops_ = std::make_unique<Ops>(stream_, B,
+                               std::max({hcE, hp_.ssmInner, hp_.nHead * D, E}));
 
   for (int64_t i = 0; i < recurrent; ++i) {
     convState_.push_back(alloc<float>((hp_.ssmConv - 1) * convChannels));
@@ -179,10 +181,13 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
 
   tokens_ = alloc<int32_t>(B);
   pos_ = alloc<int64_t>(1);
-  HIPEP_HIP(hipHostMalloc(reinterpret_cast<void **>(&stagePos_), sizeof(int64_t)));
-  HIPEP_HIP(hipHostMalloc(reinterpret_cast<void **>(&stageTokens_), B * sizeof(int32_t)));
-  HIPEP_HIP(hipHostMalloc(reinterpret_cast<void **>(&stagePle_),
-                          std::max<int64_t>(1, B * hp_.pleHeads) * sizeof(int32_t)));
+  HIPEP_HIP(
+      hipHostMalloc(reinterpret_cast<void **>(&stagePos_), sizeof(int64_t)));
+  HIPEP_HIP(hipHostMalloc(reinterpret_cast<void **>(&stageTokens_),
+                          B * sizeof(int32_t)));
+  HIPEP_HIP(
+      hipHostMalloc(reinterpret_cast<void **>(&stagePle_),
+                    std::max<int64_t>(1, B * hp_.pleHeads) * sizeof(int32_t)));
   res_ = alloc<float>(B * hcE);
   xn_ = alloc<float>(B * hcE);
   gate_ = alloc<float>(B * hcE);
@@ -227,9 +232,8 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   mask_ = alloc<uint16_t>(denseRows * capacity_);
   for (int64_t rows : {int64_t{1}, denseRows})
     attnScratchBytes_ = std::max(
-        attnScratchBytes_,
-        hip_token_major_gqa_scratch_size(1, rows, hp_.nHead, hp_.nHeadKv,
-                                         capacity_, D));
+        attnScratchBytes_, hip_token_major_gqa_scratch_size(
+                               1, rows, hp_.nHead, hp_.nHeadKv, capacity_, D));
   attnScratch_ = alloc<uint8_t>(attnScratchBytes_);
 
   if (qsa_) {
@@ -274,8 +278,8 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     moeRecords_ = alloc<int32_t>(moe::recordValues(B, kUsed, hp_.nExpert));
     xn16_ = alloc<uint16_t>(B * hcE);
     lo16_ = alloc<uint16_t>(B * hp_.hcLowRank);
-    hcPart_ = alloc<float>(dense::hcDownScratch(std::min(B, kMixerRows), hcE,
-                                                hp_.hcLowRank));
+    hcPart_ = alloc<float>(
+        dense::hcDownScratch(std::min(B, kMixerRows), hcE, hp_.hcLowRank));
     y16_ = alloc<uint16_t>(B * std::max(Hv * Ds, hp_.nHead * D));
     sh16_ = alloc<uint16_t>(B * hp_.nFfShexp);
     if (hp_.pleLayer >= 0)
@@ -311,8 +315,9 @@ Qwen4Engine::~Qwen4Engine() {
     if (graph_[v])
       (void)hipGraphDestroy(graph_[v]);
   }
-  for (void *p : {static_cast<void *>(stagePos_), static_cast<void *>(stageTokens_),
-                  static_cast<void *>(stagePle_)})
+  for (void *p :
+       {static_cast<void *>(stagePos_), static_cast<void *>(stageTokens_),
+        static_cast<void *>(stagePle_)})
     if (p)
       (void)hipHostFree(p);
   for (void *p : allocations_)
@@ -325,21 +330,24 @@ void Qwen4Engine::reset() {
   const int64_t Hk = hp_.ssmGroups, Hv = hp_.ssmDtRank, Ds = hp_.ssmState;
   const int64_t convChannels = 2 * Hk * Ds + Hv * Ds;
   for (float *p : convState_)
-    HIPEP_HIP(hipMemsetAsync(p, 0, (hp_.ssmConv - 1) * convChannels * 4, stream_));
+    HIPEP_HIP(
+        hipMemsetAsync(p, 0, (hp_.ssmConv - 1) * convChannels * 4, stream_));
   for (float *p : ssmState_)
     HIPEP_HIP(hipMemsetAsync(p, 0, Hv * Ds * Ds * 4, stream_));
   // Rows past the sequence are masked, but a masked row still meets a zero
   // weight: keep them finite.
   for (size_t i = 0; i < kCache_.size(); ++i) {
-    HIPEP_HIP(hipMemsetAsync(kCache_[i], 0, capacity_ * hp_.nHeadKv * hp_.headDim * 2, stream_));
-    HIPEP_HIP(hipMemsetAsync(vCache_[i], 0, capacity_ * hp_.nHeadKv * hp_.headDim * 2, stream_));
+    HIPEP_HIP(hipMemsetAsync(
+        kCache_[i], 0, capacity_ * hp_.nHeadKv * hp_.headDim * 2, stream_));
+    HIPEP_HIP(hipMemsetAsync(
+        vCache_[i], 0, capacity_ * hp_.nHeadKv * hp_.headDim * 2, stream_));
   }
   for (void *p : vPool_)
     HIPEP_HIP(hipMemsetAsync(p, 0, valuePoolHalves() * 2, stream_));
   if (pleState_)
-    HIPEP_HIP(hipMemsetAsync(pleState_, 0,
-                             (hp_.pleConv - 1) * hp_.pleNgram * hp_.hc * hp_.nEmbd * 4,
-                             stream_));
+    HIPEP_HIP(hipMemsetAsync(
+        pleState_, 0, (hp_.pleConv - 1) * hp_.pleNgram * hp_.hc * hp_.nEmbd * 4,
+        stream_));
   HIPEP_HIP(hipStreamSynchronize(stream_));
   position_ = 0;
   history_.clear();
@@ -361,7 +369,8 @@ void Qwen4Engine::decode(const int32_t *tokens, int64_t n, int64_t logitsFrom,
                  (long long)hp_.indexerTopK);
     qsaWarned_ = true;
   }
-  const int64_t wanted = std::max<int64_t>(0, n - std::max<int64_t>(logitsFrom, 0));
+  const int64_t wanted =
+      std::max<int64_t>(0, n - std::max<int64_t>(logitsFrom, 0));
   logits.resize(static_cast<size_t>(wanted * hp_.nVocab));
   int64_t written = 0;
   for (int64_t a = 0; a < n; a += options_.maxBatch) {
@@ -459,7 +468,8 @@ void Qwen4Engine::hcMix(const float *res, const Tensor &norm,
                                     1.0f / static_cast<float>(hc)));
     }
     HIPEP_PROFILE("hc.up");
-    HIPEP_HIP(kernels::hcUpMixQ8_0(stream_, lo_, up.data, xn_, out, T, hc, E, lr));
+    HIPEP_HIP(
+        kernels::hcUpMixQ8_0(stream_, lo_, up.data, xn_, out, T, hc, E, lr));
     return;
   }
   {
@@ -486,8 +496,8 @@ void Qwen4Engine::mixAfterBlock(const Tensor &norm, const Tensor &downInject,
   if (!halfMixer(downInject, up, T)) {
     {
       HIPEP_PROFILE("hc.postmix");
-      HIPEP_HIP(kernels::hcPostMixNorm(stream_, res_, blk_, injw_, gamma, xn_, T,
-                                       hc, E, hp_.rmsEps));
+      HIPEP_HIP(kernels::hcPostMixNorm(stream_, res_, blk_, injw_, gamma, xn_,
+                                       T, hc, E, hp_.rmsEps));
     }
     hcMix(res_, norm, downInject, up, cur_, injw_, T, /*normed=*/true);
     return;
@@ -537,18 +547,18 @@ void Qwen4Engine::ple(const Qwen4Layer &L, int64_t T) {
   HIPEP_HIP(kernels::rmsNormRows(stream_, pleKey_, E,
                                  static_cast<const float *>(L.pleNormKey.data),
                                  hc, pleKey_, E, T * hc, E, hp_.rmsEps));
-  HIPEP_HIP(kernels::rmsNormRows(stream_, res_, E,
-                                 static_cast<const float *>(L.pleNormQuery.data),
-                                 hc, pleQuery_, E, T * hc, E, hp_.rmsEps));
+  HIPEP_HIP(kernels::rmsNormRows(
+      stream_, res_, E, static_cast<const float *>(L.pleNormQuery.data), hc,
+      pleQuery_, E, T * hc, E, hp_.rmsEps));
   HIPEP_HIP(kernels::pleGate(stream_, pleKey_, pleQuery_, pleValue_, pleGated_,
                              T, hc, E));
   HIPEP_HIP(kernels::rmsNormRows(stream_, pleGated_, E,
                                  static_cast<const float *>(L.pleNormConv.data),
                                  hc, xn_, E, T * hc, E, hp_.rmsEps));
-  HIPEP_HIP(kernels::causalConvSilu(stream_, xn_, hcE, pleState_,
-                                    static_cast<const float *>(L.pleConv1d.data),
-                                    pleConv_, T, hcE, hp_.pleConv,
-                                    hp_.pleNgram));
+  HIPEP_HIP(
+      kernels::causalConvSilu(stream_, xn_, hcE, pleState_,
+                              static_cast<const float *>(L.pleConv1d.data),
+                              pleConv_, T, hcE, hp_.pleConv, hp_.pleNgram));
   HIPEP_HIP(kernels::add3(stream_, res_, pleGated_, pleConv_, T * hcE));
 }
 
@@ -580,10 +590,9 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
     const float *w = static_cast<const float *>(L.conv1d.data);
     void *convOut = chunked ? conv16_ : static_cast<void *>(conv_);
     if (T >= window)
-      HIPEP_HIP(kernels::causalConvSiluTokens(stream_, qkvz_, width,
-                                              convState_[slot], w, convOut,
-                                              chunked, T, convChannels,
-                                              hp_.ssmConv, 1));
+      HIPEP_HIP(kernels::causalConvSiluTokens(
+          stream_, qkvz_, width, convState_[slot], w, convOut, chunked, T,
+          convChannels, hp_.ssmConv, 1));
     else
       HIPEP_HIP(kernels::causalConvSilu(stream_, qkvz_, width, convState_[slot],
                                         w, conv_, T, convChannels, hp_.ssmConv,
@@ -597,9 +606,9 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
         stream_, chunked ? conv16_ : static_cast<void *>(conv_), decay_,
         betaRaw_, nullptr, state, static_cast<const float *>(L.ssmALog.data),
         static_cast<const float *>(L.ssmDt.data),
-        chunked ? gdnOut16_ : static_cast<void *>(gdnOut_), state, T, 1, Hk,
-        Hv, D, D, 1.0f / std::sqrt(static_cast<float>(D)), chunked ? 2 : 4, 0,
-        0, nullptr));
+        chunked ? gdnOut16_ : static_cast<void *>(gdnOut_), state, T, 1, Hk, Hv,
+        D, D, 1.0f / std::sqrt(static_cast<float>(D)), chunked ? 2 : 4, 0, 0,
+        nullptr));
   }
   const bool half = halfRows(L.ssmOut, T);
   {
@@ -628,29 +637,29 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
     product(cur_, curHalf(), q8, L.wv, vraw_, T);
   }
   {
-  HIPEP_PROFILE("attn.normrope");
-  HIPEP_HIP(kernels::headNormRope(stream_, qfull_, H * D * 2, D * 2,
-                                  static_cast<const float *>(L.qNorm.data),
-                                  qrot_, false, false, H * D, T, H, D,
-                                  hp_.nRot, pos_, hp_.ropeBase, hp_.rmsEps));
-  HIPEP_HIP(kernels::headNormRope(stream_, kraw_, G * D, D,
-                                  static_cast<const float *>(L.kNorm.data),
-                                  kCache_[slot], true, true, G * D, T, G, D,
-                                  hp_.nRot, pos_, hp_.ropeBase, hp_.rmsEps));
-  HIPEP_HIP(kernels::headNormRope(stream_, vraw_, G * D, D, nullptr,
-                                  vCache_[slot], true, true, G * D, T, G, D, 0,
-                                  pos_, hp_.ropeBase, hp_.rmsEps));
-  if (!vPool_.empty())
-    HIPEP_HIP(qsa::poolValues(stream_, vCache_[slot], vPool_[slot], pos_, T,
-                              capacity_, G, D, hp_.indexerKpool));
+    HIPEP_PROFILE("attn.normrope");
+    HIPEP_HIP(kernels::headNormRope(stream_, qfull_, H * D * 2, D * 2,
+                                    static_cast<const float *>(L.qNorm.data),
+                                    qrot_, false, false, H * D, T, H, D,
+                                    hp_.nRot, pos_, hp_.ropeBase, hp_.rmsEps));
+    HIPEP_HIP(kernels::headNormRope(stream_, kraw_, G * D, D,
+                                    static_cast<const float *>(L.kNorm.data),
+                                    kCache_[slot], true, true, G * D, T, G, D,
+                                    hp_.nRot, pos_, hp_.ropeBase, hp_.rmsEps));
+    HIPEP_HIP(kernels::headNormRope(stream_, vraw_, G * D, D, nullptr,
+                                    vCache_[slot], true, true, G * D, T, G, D,
+                                    0, pos_, hp_.ropeBase, hp_.rmsEps));
+    if (!vPool_.empty())
+      HIPEP_HIP(qsa::poolValues(stream_, vCache_[slot], vPool_[slot], pos_, T,
+                                capacity_, G, D, hp_.indexerKpool));
   }
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
   // A micro-batch whose every token sees at most the budget's pools attends
   // to every cell before it: the dense kernel computes exactly that. A
   // one-token step's variant was chosen by forward() (stepSelects_).
   const bool select =
-      qsa_ && (oneToken ? stepSelects_
-                        : (pos0 + T) / hp_.indexerKpool > qsaBudget_);
+      qsa_ &&
+      (oneToken ? stepSelects_ : (pos0 + T) / hp_.indexerKpool > qsaBudget_);
   if (qsa_)
     indexer(L, slot, T, select);
   if (select) {
@@ -674,9 +683,9 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
   }
   HIPEP_PROFILE("attn.out");
   const bool half = halfRows(L.wo, T);
-  HIPEP_HIP(kernels::sigmoidGateMul(stream_, attnOut_, qfull_ + D, H * D * 2,
-                                    D * 2, half ? y16_ : static_cast<void *>(y_),
-                                    half, T, H, D));
+  HIPEP_HIP(kernels::sigmoidGateMul(
+      stream_, attnOut_, qfull_ + D, H * D * 2, D * 2,
+      half ? y16_ : static_cast<void *>(y_), half, T, H, D));
   product(y_, half ? y16_ : nullptr, nullptr, L.wo, blk_, T);
 }
 
@@ -690,8 +699,8 @@ void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
     // complete.
     product(cur_, curHalf(), nullptr, L.idxK, idxNew_, T);
     HIPEP_HIP(kernels::headNormRope(stream_, idxNew_, Di, Di, nullptr,
-                                    idxRaw_[slot], false, true, Di, T, 1, Di,
-                                    0, pos_, hp_.ropeBase, hp_.rmsEps));
+                                    idxRaw_[slot], false, true, Di, T, 1, Di, 0,
+                                    pos_, hp_.ropeBase, hp_.rmsEps));
     HIPEP_HIP(qsa::updatePools(stream_, idxRaw_[slot], idxPooled_[slot],
                                static_cast<const float *>(L.idxKNorm.data),
                                pos_, T, kpool, Di, hp_.nRot, hp_.ropeBase,
@@ -787,11 +796,11 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
   if (!grouped) {
     HIPEP_PROFILE("moe.down");
     ops_->quantize(expertHidden_, hiddenQ8_, T * kUsed, F);
-    if (moeWorkspace_ && hip_kquant_mmq_moe_is_supported(
-                             T, kUsed, hp_.nExpert, E, F, downFormat)) {
+    if (moeWorkspace_ && hip_kquant_mmq_moe_is_supported(T, kUsed, hp_.nExpert,
+                                                         E, F, downFormat)) {
       HIPEP_KERNEL(hip_kquant_mmq_moe_prepare(
-          stream_, hiddenQ8_, ids_, T, kUsed, kUsed, hp_.nExpert, F,
-          downFormat, moeWorkspace_, ops_->errorFlag()));
+          stream_, hiddenQ8_, ids_, T, kUsed, kUsed, hp_.nExpert, F, downFormat,
+          moeWorkspace_, ops_->errorFlag()));
       HIPEP_KERNEL(hip_kquant_mmq_moe_matmul(
           stream_, moeWorkspace_, hiddenQ8_, L.downExps.data, moeProjected_, T,
           kUsed, hp_.nExpert, E, F, downFormat));
@@ -801,8 +810,7 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
     } else {
       HIPEP_KERNEL(hip_kquant_mul_mat_id_weighted_sum_q8_1(
           stream_, hiddenQ8_, L.downExps.data, ids_, routeWeights_, nullptr,
-          moeOut_, T, kUsed, hp_.nExpert, E, F, downFormat,
-          ops_->errorFlag()));
+          moeOut_, T, kUsed, hp_.nExpert, E, F, downFormat, ops_->errorFlag()));
     }
   }
 
@@ -810,9 +818,8 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
     HIPEP_PROFILE("moe.shared");
     if (curHalf_ && L.gateShexp.type == L.upShexp.type &&
         dense::reads(L.gateShexp.type, E) && halfRows(L.downShexp, T)) {
-      HIPEP_HIP(dense::swiglu(stream_, cur16_, L.gateShexp.data,
-                              L.upShexp.data, L.gateShexp.type, sh16_, T, Fs,
-                              E));
+      HIPEP_HIP(dense::swiglu(stream_, cur16_, L.gateShexp.data, L.upShexp.data,
+                              L.gateShexp.type, sh16_, T, Fs, E));
       product(nullptr, sh16_, nullptr, L.downShexp, shDown_, T);
     } else {
       if (T <= 8) {
@@ -871,7 +878,8 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
       HIPEP_HIP(hipStreamBeginCapture(stream_, hipStreamCaptureModeRelaxed));
       run(1, 0, /*oneToken=*/true, nullptr);
       HIPEP_HIP(hipStreamEndCapture(stream_, &graph_[v]));
-      HIPEP_HIP(hipGraphInstantiate(&graphExec_[v], graph_[v], nullptr, nullptr, 0));
+      HIPEP_HIP(
+          hipGraphInstantiate(&graphExec_[v], graph_[v], nullptr, nullptr, 0));
     }
     if (graphExec_[v])
       HIPEP_HIP(hipGraphLaunch(graphExec_[v], stream_));
@@ -893,10 +901,9 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
   const int64_t E = hp_.nEmbd, hc = hp_.hc, hcE = hc * E;
   {
     HIPEP_PROFILE("embed");
-    HIPEP_KERNEL(hip_kquant_get_rows(stream_, model_.tokEmbd.data, tokens_,
-                                     cur_, T, model_.tokEmbd.ne[1], E,
-                                     formatOf(model_.tokEmbd),
-                                     ops_->errorFlag()));
+    HIPEP_KERNEL(hip_kquant_get_rows(
+        stream_, model_.tokEmbd.data, tokens_, cur_, T, model_.tokEmbd.ne[1], E,
+        formatOf(model_.tokEmbd), ops_->errorFlag()));
     HIPEP_HIP(kernels::repeatStreams(stream_, cur_, res_, T, hc, E));
   }
 
@@ -927,7 +934,8 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
     const Qwen4Layer *next = il + 1 < layers.size() ? &layers[il + 1] : nullptr;
     mixed = next && !next->ple;
     if (mixed) {
-      mixAfterBlock(next->hcAttnNorm, next->hcAttnDownInject, next->hcAttnUp, T);
+      mixAfterBlock(next->hcAttnNorm, next->hcAttnDownInject, next->hcAttnUp,
+                    T);
     } else {
       HIPEP_PROFILE("hc.postmix");
       HIPEP_HIP(kernels::hcPostMix(stream_, res_, blk_, injw_, T, hc, E));

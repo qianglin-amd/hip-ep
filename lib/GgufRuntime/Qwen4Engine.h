@@ -26,8 +26,8 @@
 namespace hipep::gguf {
 
 struct EngineOptions {
-  int64_t context = 4096;  // tokens the caches hold
-  int64_t maxBatch = 512;  // tokens a micro-batch runs at once
+  int64_t context = 4096; // tokens the caches hold
+  int64_t maxBatch = 512; // tokens a micro-batch runs at once
 };
 
 class Qwen4Engine {
@@ -172,17 +172,17 @@ private:
   // The chunked rule (many tokens) reads F16 rows and writes F16 output.
   void *conv16_ = nullptr, *gdnOut16_ = nullptr;
   float *decay_ = nullptr, *betaRaw_ = nullptr;
-  float *qfull_ = nullptr, *kraw_ = nullptr, *vraw_ = nullptr,
-        *qrot_ = nullptr, *attnOut_ = nullptr;
+  float *qfull_ = nullptr, *kraw_ = nullptr, *vraw_ = nullptr, *qrot_ = nullptr,
+        *attnOut_ = nullptr;
   void *mask_ = nullptr;
   void *attnScratch_ = nullptr;
   size_t attnScratchBytes_ = 0;
 
   // QSA (Qsa.h): kept whenever the context can pass the indexer's budget.
   bool qsa_ = false;
-  int64_t qsaBudget_ = 0;     // pools a token attends to
-  int64_t qsaPools_ = 0;      // pools the context holds
-  int64_t qsaWords_ = 0;      // 32-bit words of a token's selection
+  int64_t qsaBudget_ = 0; // pools a token attends to
+  int64_t qsaPools_ = 0;  // pools the context holds
+  int64_t qsaWords_ = 0;  // 32-bit words of a token's selection
   // Per attention layer: the raw indexer keys and the pooled ones (binary16).
   std::vector<float *> idxRaw_;
   std::vector<void *> idxPooled_;
@@ -197,9 +197,9 @@ private:
   void *idxQRot_ = nullptr; // the indexer's queries, binary16
   uint32_t *qsaSel_ = nullptr;
   void indexer(const Qwen4Layer &L, int64_t slot, int64_t T, bool select);
-  float *routerLogits_ = nullptr, *routeWeights_ = nullptr, *expertHidden_ = nullptr,
-        *moeOut_ = nullptr, *shGate_ = nullptr, *shUp_ = nullptr,
-        *shDown_ = nullptr;
+  float *routerLogits_ = nullptr, *routeWeights_ = nullptr,
+        *expertHidden_ = nullptr, *moeOut_ = nullptr, *shGate_ = nullptr,
+        *shUp_ = nullptr, *shDown_ = nullptr;
   void *curQ8_ = nullptr, *hiddenQ8_ = nullptr;
   // Many tokens: the experts' MMQ products, routed rows sorted by expert.
   float *expertGate_ = nullptr, *moeProjected_ = nullptr;

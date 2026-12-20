@@ -53,7 +53,8 @@ void Ops::matmul(const float *act, const Tensor &w, float *out, int64_t M) {
   if (M <= 0)
     return;
   if (M > maxRows_ || K > maxK_)
-    throw std::runtime_error("a product is larger than the scratch was sized for");
+    throw std::runtime_error(
+        "a product is larger than the scratch was sized for");
   if (w.type == kF32 || w.type == kF16 || w.type == kBF16) {
     HIPEP_HIP(kernels::denseMatmul(stream_, act, w.data, w.type, out, M, N, K));
     return;
