@@ -7,6 +7,7 @@
 
 #include "HipCheck.h"
 #include "Kernels.h"
+#include "Moe.h"
 #include "Qsa.h"
 
 #include "hip/kquant_abi.h"
@@ -31,6 +32,11 @@ constexpr int64_t kKeyTile = 256;
 // From this many tokens the gated delta rule runs chunked (the kernel's own
 // threshold).
 constexpr int64_t kChunkedRuleTokens = 16;
+
+// From this many tokens the routed experts run grouped by expert (Moe.h);
+// with fewer, most experts have a single route and the per-route kernels are
+// as fast.
+constexpr int64_t kGroupedMoeTokens = 32;
 
 int64_t roundUp(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
 
@@ -238,6 +244,14 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     moeWorkspace_ = alloc<uint8_t>(std::max(
         hip_kquant_mmq_moe_workspace_bytes(B, kUsed, hp_.nExpert, E),
         hip_kquant_mmq_moe_workspace_bytes(B, kUsed, hp_.nExpert, hp_.nFfExp)));
+  }
+  if (B >= kGroupedMoeTokens) {
+    cur16_ = alloc<uint16_t>(B * E);
+    expertHidden16_ = alloc<uint16_t>(B * kUsed * hp_.nFfExp);
+    moeProjected16_ = alloc<uint16_t>(B * kUsed * E);
+    moeRows_ = alloc<int32_t>(hp_.nExpert * B);
+    moeCounts_ = alloc<int32_t>(hp_.nExpert);
+    moeRecords_ = alloc<int32_t>(moe::recordValues(B, kUsed, hp_.nExpert));
   }
   moeOut_ = alloc<float>(B * E);
   shGate_ = alloc<float>(B * hp_.nFfShexp);
@@ -598,16 +612,37 @@ void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
 void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
   const int64_t E = hp_.nEmbd, kUsed = hp_.nExpertUsed, F = hp_.nFfExp;
   const int64_t Fs = hp_.nFfShexp;
+  const bool grouped = cur16_ && T >= kGroupedMoeTokens &&
+                       moe::supported(L.gateExps.type, L.upExps.type,
+                                      L.downExps.type, E, F, hp_.nExpert);
   {
     HIPEP_PROFILE("moe.router");
     ops_->matmul(cur_, L.gateInp, routerLogits_, T);
     HIPEP_HIP(kernels::moeRoute(stream_, routerLogits_, ids_, routeWeights_, T,
                                 hp_.nExpert, kUsed, hp_.expertWeightsScale));
-    ops_->quantize(cur_, curQ8_, T, E);
+    if (grouped) {
+      HIPEP_HIP(moe::toHalf(stream_, cur_, cur16_, T * E));
+      HIPEP_HIP(moe::group(stream_, ids_, moeRows_, moeCounts_, moeRecords_, T,
+                           kUsed, hp_.nExpert, options_.maxBatch));
+    } else {
+      ops_->quantize(cur_, curQ8_, T, E);
+    }
   }
   const int gateFormat = formatOf(L.gateExps), upFormat = formatOf(L.upExps);
   const int downFormat = formatOf(L.downExps);
-  {
+  if (grouped) {
+    {
+      HIPEP_PROFILE("moe.gate_up");
+      HIPEP_HIP(moe::gateUp(stream_, cur16_, L.gateExps.data, L.upExps.data,
+                            L.gateExps.type, moeRows_, moeRecords_,
+                            expertHidden16_, T, kUsed, hp_.nExpert, F, E,
+                            options_.maxBatch));
+    }
+    HIPEP_PROFILE("moe.down");
+    HIPEP_HIP(moe::down(stream_, expertHidden16_, L.downExps.data,
+                        L.downExps.type, moeRows_, moeRecords_, moeProjected16_,
+                        T, kUsed, hp_.nExpert, E, F, options_.maxBatch));
+  } else {
     HIPEP_PROFILE("moe.gate_up");
     // Gate and up of one format share the expert-sorted activations.
     if (moeWorkspace_ && gateFormat == upFormat &&
@@ -632,7 +667,7 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
           nullptr, 1.0f, 0.0f, 0.0f, ops_->errorFlag()));
     }
   }
-  {
+  if (!grouped) {
     HIPEP_PROFILE("moe.down");
     ops_->quantize(expertHidden_, hiddenQ8_, T * kUsed, F);
     if (moeWorkspace_ && hip_kquant_mmq_moe_is_supported(
@@ -667,9 +702,14 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
                                     HIP_KQUANT_GLU_SILU));
   }
   ops_->matmul(shUp_, L.downShexp, shDown_, T);
-  HIPEP_HIP(kernels::sharedExpertCombine(
-      stream_, cur_, static_cast<const float *>(L.gateInpShexp.data), moeOut_,
-      shDown_, blk_, T, E));
+  const float *sharedGate = static_cast<const float *>(L.gateInpShexp.data);
+  if (grouped) {
+    HIPEP_HIP(moe::combine(stream_, cur_, sharedGate, moeProjected16_,
+                           routeWeights_, shDown_, blk_, T, kUsed, E));
+  } else {
+    HIPEP_HIP(kernels::sharedExpertCombine(stream_, cur_, sharedGate, moeOut_,
+                                           shDown_, blk_, T, E));
+  }
 }
 
 void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,

@@ -169,6 +169,12 @@ private:
   // Many tokens: the experts' MMQ products, routed rows sorted by expert.
   float *expertGate_ = nullptr, *moeProjected_ = nullptr;
   void *moeWorkspace_ = nullptr;
+  // Many tokens, where Moe.h has products for the layer's expert tensors:
+  // binary16 activations, hidden and projected rows, and each expert's routes
+  // cut into records.
+  void *cur16_ = nullptr, *expertHidden16_ = nullptr,
+       *moeProjected16_ = nullptr;
+  int32_t *moeRows_ = nullptr, *moeCounts_ = nullptr, *moeRecords_ = nullptr;
   float *pleEmb_ = nullptr, *pleKey_ = nullptr, *pleValue_ = nullptr,
         *pleQuery_ = nullptr, *pleGated_ = nullptr, *pleConv_ = nullptr;
   float *logits_ = nullptr;

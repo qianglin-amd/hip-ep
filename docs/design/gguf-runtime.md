@@ -56,6 +56,7 @@ sets the micro-batch, so `-b 1` checks the one-token path.
 | `Qwen4Engine` | one sequence: its caches and the forward pass over micro-batches |
 | `Ops` | products by a weight: packed blocks by the K-quant kernels (MMVQ for up to 8 rows, MMQ for more), dense F32/F16/BF16 by the runtime's own GEMV or tiled kernel |
 | `Kernels` | the runtime's own kernels (`Kernels.h` lists them) |
+| `Moe` | the routed experts of many tokens, grouped by expert (`Moe.h`) |
 
 ## The forward pass
 
@@ -68,8 +69,9 @@ causal convolution, L2-normed q and k, `hip_gated_delta_net_ggml`, a
 sigmoid-gated RMSNorm) or full attention (q with a per-head gate, per-head
 RMSNorm, rotary embedding of the first `rope.dimension_count` values, an F16
 token-major cache, `hip_token_major_gqa`). The feed-forward is a softmax
-router's top `expert_used_count` experts (`hip_kquant_mmq_moe_*` for many
-tokens, `hip_kquant_mul_mat_id_*` for a few) plus a shared expert gated by a
+router's top `expert_used_count` experts (grouped products for 32 tokens or
+more, see below; the K-quant kernels' `hip_kquant_mmq_moe_*` and
+`hip_kquant_mul_mat_id_*` for fewer) plus a shared expert gated by a
 sigmoid of one dot product. One layer first adds PLE, n-gram hash embeddings:
 the hashes are computed on the host from the sequence's tokens, the rows
 gathered from the packed table, and a gated value and its dilated causal
@@ -94,10 +96,42 @@ kernel, which computes the same. The gated delta rule runs on
 `hip_gated_delta_net` (chunked over F16 rows for many tokens); its value
 heads are reordered at load into that kernel's q/k pairing.
 
+### Routed experts of many tokens
+
+A route is a (token, slot) pair. For a micro-batch of 32 tokens or more
+(`Moe.h`) the routes are bucketed by expert on the device and each expert's
+routes cut into records of at most 128. A record is one dense product per
+tile of output channels: a workgroup stages the record's activation rows, as
+binary16, through shared memory 64 values at a time, while each lane
+dequantizes its channel's packed row (Q4_K, Q5_K, Q6_K or IQ4_XS) to binary16
+in registers, and WMMA accumulates in binary32. So an expert's weights are
+read and decoded once for all of its routes, and the activations are never
+quantized. Gate and up share a workgroup, which writes their SwiGLU; the down
+product writes each route's row, and one kernel a token sums its routes by
+their router weights and adds the gated shared expert.
+
+Two points the kernel depends on:
+
+- Shared memory has 32 banks of four bytes, and the lanes of one instruction
+  that read the same bank take turns. A stage's rows are 128 bytes, so the
+  sixteen rows a wave reads a chunk of would share four banks; the 16-byte
+  chunks of a row are stored XOR-swizzled by the row index so they spread
+  over all of them. Stored plainly the products run about four times slower.
+- Activation rows and packed weights are loaded a stage ahead of their use,
+  and the stage barrier waits on shared memory only, so those loads stay in
+  flight across it.
+
+The hidden and projected rows are binary16, saturated; the layer's input and
+output stay binary32. Other expert formats, other devices than gfx11 and
+smaller micro-batches keep the K-quant kernels' paths.
+
 ## Limits
 
 - One sequence at a time; token ids in and logits out (no tokenizer yet).
 - The QSA kernel needs gfx11 (wave32 WMMA) and Qwen4's shapes (D 256, 8
   query heads a KV head, pools of 4); a one-token step's sparse attention
   runs two workgroups.
+- The grouped expert products need gfx11 as well, expert tensors of Q4_K,
+  Q5_K, Q6_K or IQ4_XS (gate and up of one type) and widths that are
+  multiples of 256.
 - The multi-token prediction block is loaded by nothing yet.

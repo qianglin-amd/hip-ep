@@ -26,6 +26,7 @@ hip_add_library(hipep_gguf STATIC
   Qwen4Engine.cpp
   Ops.cpp
   Kernels.hip
+  Moe.hip
   Qsa.hip
   INCLUDE_DIRECTORIES
     "${CMAKE_CURRENT_SOURCE_DIR}"
