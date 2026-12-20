@@ -264,7 +264,8 @@ typedef struct {
 // A prepared Q8_1 activation's `s` holds d * sum(q) as F16, as llama.cpp's
 // Q8_1 and MMQ producers store it: the minimum term of Q4_K/Q5_K then sees the
 // same quantized activation as the product. An activation of a single row
-// holds the exact signed sum(q) as 16-bit integer bits instead.
+// holds the exact signed sum(q) as 16-bit integer bits instead, as does every
+// row of one that hip_quantize_q8_1_integer_sums prepared.
 typedef struct {
   HIP_KQUANT_ALIGNAS(HIP_Q8_1_BLOCK_ALIGNMENT) uint16_t d;
   uint16_t s;

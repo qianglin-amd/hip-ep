@@ -8,7 +8,9 @@
 // its expert's matrix, their SwiGLU, and the routes' weighted sum, for every
 // format and SwiGLU format pair the entry points dispatch, also with the
 // experts' biases, SWIGLU_OAI (gpt-oss's) and the clamped form with no clamp.
-// One token and one route (integer Q8_1 sums), a few tokens, and a prompt's
+// One token and one route (integer Q8_1 sums), a few tokens (also with every
+// token's sums integers: the _integer_sums entry points, whose tokens are bit
+// for bit what each is alone), and a prompt's
 // 130 (two output columns a lane group, and the expert-sorted MMQ path, also
 // with duplicate expert ids: one expert taking more rows than there are
 // tokens), and the MMQ path's F32 epilogues (bias, GLU, weighted sum) on
@@ -26,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -65,6 +68,15 @@ bool download(std::vector<T> &host, const DeviceBuffer &device) {
                   "D2H");
 }
 
+/// `rows` F32 activation rows of K.
+std::vector<float> activationValues(int64_t rows) {
+  std::vector<float> values(static_cast<size_t>(rows * kK));
+  for (size_t i = 0; i < values.size(); ++i)
+    values[i] = 0.7f * std::sin(static_cast<float>(i) * 0.031f) +
+                static_cast<float>(static_cast<int>(i % 23) - 11) * 0.02f;
+  return values;
+}
+
 /// `rows` F32 activation rows of K, quantized to Q8_1 on the device as the
 /// compiled code quantizes them; the blocks on the device and on the host.
 struct Activations {
@@ -73,10 +85,7 @@ struct Activations {
   explicit Activations(hipStream_t stream, int64_t rows)
       : host(static_cast<size_t>(rows * kGroupsPerRow)),
         device(host.size() * sizeof(Q8_1Block)) {
-    std::vector<float> values(static_cast<size_t>(rows * kK));
-    for (size_t i = 0; i < values.size(); ++i)
-      values[i] = 0.7f * std::sin(static_cast<float>(i) * 0.031f) +
-                  static_cast<float>(static_cast<int>(i % 23) - 11) * 0.02f;
+    const std::vector<float> values = activationValues(rows);
     DeviceBuffer f32(values.size() * sizeof(float));
     if (!upload(f32, values) || !device.get() ||
         hip_quantize_q8_1(stream, static_cast<const float *>(f32.get()),
@@ -277,6 +286,93 @@ bool swiglu(hipStream_t stream, int gateFormat, int upFormat, int64_t tokens,
           return false;
         }
       }
+  return true;
+}
+
+/// The _integer_sums entry points: a few tokens' SwiGLU against the host's
+/// dot products with every row's sums integers, and bit for bit what each
+/// token's own call returns - the property a caller that runs a token now
+/// alone and now among others relies on.
+template <typename GateBlock, typename UpBlock>
+bool swigluIntegerSums(hipStream_t stream, int gateFormat, int upFormat,
+                       int64_t tokens, const char *name) {
+  const std::vector<GateBlock> gate =
+      makeKQuantWeights<GateBlock>(kExperts * kN * kBlocksPerRow, 5);
+  const std::vector<UpBlock> up =
+      makeKQuantWeights<UpBlock>(kExperts * kN * kBlocksPerRow, 97);
+  const std::vector<float> values = activationValues(tokens);
+  const std::vector<int32_t> ids = makeExpertIds(tokens);
+  std::vector<Q8_1Block> blocks(static_cast<size_t>(tokens * kGroupsPerRow));
+  std::vector<float> actual(static_cast<size_t>(tokens * kSelected * kN));
+  std::vector<float> alone(static_cast<size_t>(kSelected * kN));
+  DeviceBuffer f32(values.size() * sizeof(float));
+  DeviceBuffer q8(blocks.size() * sizeof(Q8_1Block));
+  DeviceBuffer q8Alone(kGroupsPerRow * sizeof(Q8_1Block));
+  DeviceBuffer gateDevice(gate.size() * sizeof(GateBlock));
+  DeviceBuffer upDevice(up.size() * sizeof(UpBlock));
+  DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
+  DeviceBuffer outputDevice(actual.size() * sizeof(float));
+  DeviceBuffer aloneDevice(alone.size() * sizeof(float));
+  ErrorFlag flag;
+  if (!upload(f32, values) || !q8.get() || !q8Alone.get() ||
+      !upload(gateDevice, gate) || !upload(upDevice, up) ||
+      !upload(idDevice, ids) || !outputDevice.get() || !aloneDevice.get() ||
+      !flag.clear())
+    return false;
+  const float *rows = static_cast<const float *>(f32.get());
+  const int32_t *idRows = static_cast<const int32_t *>(idDevice.get());
+  if (hip_quantize_q8_1_integer_sums(stream, rows, q8.get(), tokens, kK, 1) !=
+          0 ||
+      hip_kquant_mul_mat_id_swiglu_q8_1_integer_sums(
+          stream, q8.get(), gateDevice.get(), upDevice.get(), idRows,
+          static_cast<float *>(outputDevice.get()), tokens, 1, kSelected,
+          kExperts, kN, kK, gateFormat, upFormat, /*gate_bias=*/nullptr,
+          /*up_bias=*/nullptr, kPlainGlu.alpha, kPlainGlu.beta, kPlainGlu.limit,
+          flag.device.get()) != 0 ||
+      !checkHip(hipStreamSynchronize(stream), "mul_mat_id_swiglu") ||
+      !download(blocks, q8) || !download(actual, outputDevice) ||
+      flag.read() != 0) {
+    std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
+    return false;
+  }
+  for (int64_t t = 0; t < tokens; ++t)
+    for (int64_t s = 0; s < kSelected; ++s)
+      for (int64_t n = 0; n < kN; ++n) {
+        const Q8_1Block *row = blocks.data() + t * kGroupsPerRow;
+        const int32_t expert = ids[t * kSelected + s];
+        const float expected = referenceGlu(
+            routeDot(gate, expert, n, row, /*integerSum=*/true),
+            routeDot(up, expert, n, row, /*integerSum=*/true), kPlainGlu);
+        const float got = actual[(t * kSelected + s) * kN + n];
+        if (!close(got, expected)) {
+          std::fprintf(stderr, "%s: %s [%lld,%lld,%lld] = %g, expected %g\n",
+                       kTestName, name, (long long)t, (long long)s,
+                       (long long)n, got, expected);
+          return false;
+        }
+      }
+  for (int64_t t = 0; t < tokens; ++t) {
+    if (hip_quantize_q8_1(stream, rows + t * kK, q8Alone.get(), 1, kK, 1) !=
+            0 ||
+        hip_kquant_mul_mat_id_swiglu_q8_1(
+            stream, q8Alone.get(), gateDevice.get(), upDevice.get(),
+            idRows + t * kSelected, static_cast<float *>(aloneDevice.get()), 1,
+            1, kSelected, kExperts, kN, kK, gateFormat, upFormat,
+            /*gate_bias=*/nullptr, /*up_bias=*/nullptr, kPlainGlu.alpha,
+            kPlainGlu.beta, kPlainGlu.limit, flag.device.get()) != 0 ||
+        !checkHip(hipStreamSynchronize(stream), "mul_mat_id_swiglu") ||
+        !download(alone, aloneDevice) || flag.read() != 0) {
+      std::fprintf(stderr, "%s: %s did not run for a token alone\n", kTestName,
+                   name);
+      return false;
+    }
+    if (std::memcmp(alone.data(), actual.data() + t * kSelected * kN,
+                    alone.size() * sizeof(float)) != 0) {
+      std::fprintf(stderr, "%s: %s: token %lld differs from its own call\n",
+                   kTestName, name, (long long)t);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -759,6 +855,19 @@ int main() {
     passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens,
                                     kSelected, "weighted sum with a bias",
                                     /*withBias=*/true);
+  }
+  // Every token's Q8_1 sums integers, for the formats whose products read
+  // them and one that does not.
+  for (int64_t tokens : {int64_t{2}, int64_t{5}, int64_t{8}}) {
+    passed &= swigluIntegerSums<Q4KBlock, Q4KBlock>(
+        stream, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q4_K, tokens,
+        "SwiGLU Q4_K/Q4_K, integer sums");
+    passed &= swigluIntegerSums<Q5KBlock, Q5KBlock>(
+        stream, HIP_KQUANT_FORMAT_Q5_K, HIP_KQUANT_FORMAT_Q5_K, tokens,
+        "SwiGLU Q5_K/Q5_K, integer sums");
+    passed &= swigluIntegerSums<Q4KBlock, Q6KBlock>(
+        stream, HIP_KQUANT_FORMAT_Q4_K, HIP_KQUANT_FORMAT_Q6_K, tokens,
+        "SwiGLU Q4_K/Q6_K, integer sums");
   }
   // One token on one route: the weighted sum's integer Q8_1 sums.
   passed &= weightedSum<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, 1, 1,

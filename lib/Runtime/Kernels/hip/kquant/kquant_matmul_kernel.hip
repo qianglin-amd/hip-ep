@@ -50,7 +50,8 @@ using Q8_1Block = hip_q8_1_block_t;
 
 // What a Q8_1 block's sum field holds. Prepared activations
 // (hip_quantize_q8_1, hip_skip_rms_norm_q8_1) are kSumIntegerForOneRow, the
-// layout hip/kquant_abi.h describes; hip_kquant_matmul's Q5_K product reads
+// layout hip/kquant_abi.h describes, and hip_quantize_q8_1_integer_sums's
+// kSumInteger; hip_kquant_matmul's Q5_K product reads
 // kSumScaleTimesQuantized for one row too.
 enum Q8SumMode : int {
   // The F16 d * sum(q).
@@ -58,6 +59,8 @@ enum Q8SumMode : int {
   // The signed integer sum(q) bits when the activation is one row, else as
   // kSumScaleTimesQuantized.
   kSumIntegerForOneRow,
+  // The signed integer sum(q) bits.
+  kSumInteger,
 };
 
 template <typename Block>
@@ -178,9 +181,11 @@ __device__ int waveReduceSum(int value) {
   return value;
 }
 
+/// What a quantizing kernel writes for an activation of `totalRows` rows:
+/// kSumScaleTimesQuantized or kSumInteger.
 int resolveQ8SumMode(int sumMode, int64_t totalRows) {
-  if (sumMode == kSumIntegerForOneRow && totalRows > 1)
-    return kSumScaleTimesQuantized;
+  if (sumMode == kSumIntegerForOneRow)
+    return totalRows > 1 ? kSumScaleTimesQuantized : kSumInteger;
   return sumMode;
 }
 
@@ -217,7 +222,7 @@ __global__ void quantizeQ8_1Kernel(const float *__restrict__ activation,
   }
   if (lane == 0) {
     quantized[blockIndex].d = floatToHalfBits(scale);
-    if (sumMode == kSumIntegerForOneRow) {
+    if (sumMode == kSumInteger) {
       const int16_t signedSum = static_cast<int16_t>(quantizedSum);
       __builtin_memcpy(&quantized[blockIndex].s, &signedSum, sizeof(signedSum));
     } else {
@@ -320,7 +325,7 @@ __global__ void addRmsNormQuantizeQ8_1Kernel(const float *lhs, const float *rhs,
       outputBlock.qs[lane] = static_cast<int8_t>(quant);
     if (lane == 0) {
       outputBlock.d = floatToHalfBits(q8Scale);
-      if (sumMode == kSumIntegerForOneRow) {
+      if (sumMode == kSumInteger) {
         const int16_t signedSum = static_cast<int16_t>(quantizedSum);
         __builtin_memcpy(&outputBlock.s, &signedSum, sizeof(signedSum));
       } else {
@@ -2105,11 +2110,9 @@ __global__ void moeBiasKernel(float *__restrict__ output,
   output[index] += bias[static_cast<int64_t>(expert) * N + index % N];
 }
 
-} // namespace
-
-extern "C" int hip_quantize_q8_1(void *stream, const float *activation,
-                                      void *quantizedActivation, int64_t M,
-                                      int64_t K, int64_t batchCount) {
+int quantizeQ8_1(void *stream, const float *activation,
+                 void *quantizedActivation, int64_t M, int64_t K,
+                 int64_t batchCount, int sumMode) {
   if (!activation || !quantizedActivation) {
     std::fprintf(stderr,
                  "[custom_kernels] hip_quantize_q8_1: null tensor\n");
@@ -2147,7 +2150,25 @@ extern "C" int hip_quantize_q8_1(void *stream, const float *activation,
   }
   return launchQuantizeQ8_1(stream, activation,
                             static_cast<Q8_1Block *>(quantizedActivation), M, K,
-                            batchCount, waveSize, kSumIntegerForOneRow);
+                            batchCount, waveSize, sumMode);
+}
+
+} // namespace
+
+extern "C" int hip_quantize_q8_1(void *stream, const float *activation,
+                                      void *quantizedActivation, int64_t M,
+                                      int64_t K, int64_t batchCount) {
+  return quantizeQ8_1(stream, activation, quantizedActivation, M, K, batchCount,
+                      kSumIntegerForOneRow);
+}
+
+extern "C" int hip_quantize_q8_1_integer_sums(void *stream,
+                                              const float *activation,
+                                              void *quantizedActivation,
+                                              int64_t M, int64_t K,
+                                              int64_t batchCount) {
+  return quantizeQ8_1(stream, activation, quantizedActivation, M, K, batchCount,
+                      kSumInteger);
 }
 
 extern "C" int hip_skip_rms_norm_q8_1(
@@ -2464,13 +2485,18 @@ extern "C" int hip_kquant_mul_mat_id_q8_1(
   return -1;
 }
 
-extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
+namespace {
+
+/// `integerSums`: every activation block's sum is its quants' integer sum
+/// (hip_quantize_q8_1_integer_sums), not only a single row's.
+int mulMatIdSwiGluQ8_1(
     void *stream, const void *quantized_activations, const void *gate_weights,
     const void *up_weights, const int32_t *expert_ids, float *output,
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
     int up_format_id, const float *gate_bias, const float *up_bias,
-    float alpha, float beta, float limit, void *device_error_flag) {
+    float alpha, float beta, float limit, void *device_error_flag,
+    bool integerSums) {
   const int64_t upBlockElements = formatBlockElements(up_format_id);
   if (!quantized_activations || !gate_weights || !up_weights || !expert_ids ||
       !output || !device_error_flag ||
@@ -2494,7 +2520,7 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
     return -1;
   }
   const bool wide = useWideExpertOutputTile(token_count, N, device);
-  const bool integerSum = token_count * activation_routes == 1;
+  const bool integerSum = integerSums || token_count * activation_routes == 1;
   int *flag = static_cast<int *>(device_error_flag);
   const RoutedGlu glu{gate_bias, up_bias, alpha, beta, limit};
   const int status = visitSwiGluFormats(
@@ -2521,6 +2547,38 @@ extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
                "unsupported format pair %d/%d\n",
                gate_format_id, up_format_id);
   return -1;
+}
+
+} // namespace
+
+extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, const float *gate_bias, const float *up_bias,
+    float alpha, float beta, float limit, void *device_error_flag) {
+  return mulMatIdSwiGluQ8_1(stream, quantized_activations, gate_weights,
+                            up_weights, expert_ids, output, token_count,
+                            activation_routes, selected_experts, expert_count,
+                            N, K, gate_format_id, up_format_id, gate_bias,
+                            up_bias, alpha, beta, limit, device_error_flag,
+                            /*integerSums=*/false);
+}
+
+extern "C" int hip_kquant_mul_mat_id_swiglu_q8_1_integer_sums(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, const float *gate_bias, const float *up_bias,
+    float alpha, float beta, float limit, void *device_error_flag) {
+  return mulMatIdSwiGluQ8_1(stream, quantized_activations, gate_weights,
+                            up_weights, expert_ids, output, token_count,
+                            activation_routes, selected_experts, expert_count,
+                            N, K, gate_format_id, up_format_id, gate_bias,
+                            up_bias, alpha, beta, limit, device_error_flag,
+                            /*integerSums=*/true);
 }
 
 extern "C" int hip_kquant_mul_mat_id_weighted_sum_q8_1(

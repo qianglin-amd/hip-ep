@@ -5583,6 +5583,15 @@ HIP_KERNEL_API int hip_quantize_q8_1(void *stream, const float *activation,
                                      void *quantized_activation, int64_t M,
                                      int64_t K, int64_t batch_count);
 
+/* As hip_quantize_q8_1, with every block's sum its quants' integer sum
+ * however many rows there are (hip/kquant_abi.h): for the products named
+ * _integer_sums only. */
+HIP_KERNEL_API int hip_quantize_q8_1_integer_sums(void *stream,
+                                                  const float *activation,
+                                                  void *quantized_activation,
+                                                  int64_t M, int64_t K,
+                                                  int64_t batch_count);
+
 /* residual = lhs + rhs, then RMSNorm(residual) * scale into Q8_1. */
 HIP_KERNEL_API int hip_skip_rms_norm_q8_1(void *stream, const float *lhs,
                                           const float *rhs, const float *scale,
@@ -5652,6 +5661,17 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
  * limit 0, otherwise hip.swiglu's clamped form (limit 0: no clamp; with a
  * positive limit, GGML's SWIGLU_OAI). Output [T, S, N]. */
 HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1(
+    void *stream, const void *quantized_activations, const void *gate_weights,
+    const void *up_weights, const int32_t *expert_ids, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int gate_format_id,
+    int up_format_id, const float *gate_bias, const float *up_bias,
+    float alpha, float beta, float limit, void *device_error_flag);
+
+/* hip_kquant_mul_mat_id_swiglu_q8_1 over activations of
+ * hip_quantize_q8_1_integer_sums: a token's products are then the ones it
+ * has as the only token, whatever token_count is. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_swiglu_q8_1_integer_sums(
     void *stream, const void *quantized_activations, const void *gate_weights,
     const void *up_weights, const int32_t *expert_ids, float *output,
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
