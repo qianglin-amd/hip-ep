@@ -84,10 +84,20 @@ every position. A few tokens' hyper-connection products read their Q8_0
 weights in place with their epilogues fused, and the activation the
 projections of a token mixer share is quantized to Q8_1 once.
 
+Full attention follows Qwen4's sparse selection (QSA, `Qsa.h`): the raw
+indexer keys and the pooled keys of complete pools are kept per layer, each
+token scores its visible pools, a radix select keeps the budget's best as a
+bitmap, and a WMMA kernel attends over the union of two consecutive tokens'
+selections and tails, masked per token, reading the caches in place. A
+micro-batch whose tokens see at most the budget's pools runs the dense
+kernel, which computes the same. The gated delta rule runs on
+`hip_gated_delta_net` (chunked over F16 rows for many tokens); its value
+heads are reordered at load into that kernel's q/k pairing.
+
 ## Limits
 
 - One sequence at a time; token ids in and logits out (no tokenizer yet).
-- Attention is dense. It equals Qwen4's sparse (QSA) attention while the
-  indexer's budget (`attention.indexer.top_k` cells) holds every cell a query
-  sees; past that the runtime warns, and the indexer is future work.
+- The QSA kernel needs gfx11 (wave32 WMMA) and Qwen4's shapes (D 256, 8
+  query heads a KV head, pools of 4); a one-token step's sparse attention
+  runs two workgroups.
 - The multi-token prediction block is loaded by nothing yet.
