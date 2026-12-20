@@ -24,8 +24,10 @@ hip_add_library(hipep_gguf STATIC
   GgufFile.cpp
   Qwen4Model.cpp
   Qwen4Engine.cpp
+  Qwen4Draft.cpp
   Ops.cpp
   Dense.hip
+  Draft.hip
   Kernels.hip
   Moe.hip
   Qsa.hip

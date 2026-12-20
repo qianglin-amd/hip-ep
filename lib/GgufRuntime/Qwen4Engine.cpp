@@ -6,6 +6,7 @@
 #include "Qwen4Engine.h"
 
 #include "Dense.h"
+#include "Draft.h"
 #include "HipCheck.h"
 #include "Kernels.h"
 #include "Moe.h"
@@ -29,6 +30,15 @@ namespace {
 // Attention's key tiles: a cache window of whole tiles takes the grouped
 // kernel, the rest of the last tile masked.
 constexpr int64_t kKeyTile = 256;
+// The most tokens of a pass that are computed as one-token steps compute
+// them, bit for bit: drafted generation's rounds, whose picks must be those
+// of decoding a token at a time. No more than the products of a few rows
+// take (Ops::matmulQ8).
+constexpr int64_t kStepRows = 8;
+static_assert(Qwen4Engine::kMaxDraft + 1 <= kStepRows,
+              "a round's pass must be one of steps");
+static_assert(kStepRows <= kernels::kHcFusedRows,
+              "a step's mixers are the fused ones");
 
 // From this many tokens the gated delta rule runs chunked (the kernel's own
 // threshold).
@@ -48,7 +58,12 @@ constexpr int64_t kLogitRows = 512;
 
 int64_t roundUp(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
 
-int formatOf(const Tensor &t) {
+// The types whose products read a sum of each Q8_1 activation block.
+bool readsSums(uint32_t type) { return type == kQ4_K || type == kQ5_K; }
+
+} // namespace
+
+int Qwen4Engine::formatOf(const Tensor &t) {
   const int f = kquantFormat(t.type);
   if (f < 0)
     throw std::runtime_error("a packed weight has GGML type " +
@@ -56,8 +71,6 @@ int formatOf(const Tensor &t) {
                              ", which no K-quant kernel reads");
   return f;
 }
-
-} // namespace
 
 #define HIPEP_PROFILE(name) ProfileScope hipep_profile_scope_(*this, name)
 
@@ -90,12 +103,14 @@ Qwen4Engine::ProfileScope::~ProfileScope() {
     (void)hipStreamSynchronize(engine.stream_);
     const std::chrono::duration<double, std::milli> elapsed =
         std::chrono::steady_clock::now() - began;
-    engine.profileMarks_.push_back({name, nullptr, nullptr, elapsed.count()});
+    engine.profileMarks_.push_back(
+        {name, nullptr, nullptr, elapsed.count(), engine.profilePrefix_});
     return;
   }
   hipEvent_t end = engine.profileEvent();
   (void)hipEventRecord(end, engine.stream_);
-  engine.profileMarks_.push_back({name, start, end, 0.0});
+  engine.profileMarks_.push_back(
+      {name, start, end, 0.0, engine.profilePrefix_});
 }
 
 void Qwen4Engine::printProfile() {
@@ -105,7 +120,8 @@ void Qwen4Engine::printProfile() {
     float ms = static_cast<float>(m.hostMs);
     if (m.start)
       HIPEP_HIP(hipEventElapsedTime(&ms, m.start, m.end));
-    ProfileEntry &entry = totals[m.name];
+    ProfileEntry &entry =
+        totals[std::string(m.prefix ? m.prefix : "") + m.name];
     ++entry.calls;
     entry.seconds += ms * 1e-3;
   }
@@ -129,11 +145,14 @@ void Qwen4Engine::printProfile() {
   std::fprintf(stderr, "%-24s %8s %10.2f\n", "total", "", total * 1e3);
 }
 
-template <typename T> T *Qwen4Engine::alloc(size_t count) {
+void *Qwen4Engine::allocBytes(size_t bytes, bool pinned) {
   void *p = nullptr;
-  HIPEP_HIP(hipMalloc(&p, std::max<size_t>(count, 1) * sizeof(T)));
-  allocations_.push_back(p);
-  return static_cast<T *>(p);
+  if (pinned)
+    HIPEP_HIP(hipHostMalloc(&p, bytes));
+  else
+    HIPEP_HIP(hipMalloc(&p, bytes));
+  (pinned ? pinned_ : allocations_).push_back(p);
+  return p;
 }
 
 Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
@@ -147,6 +166,18 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   const int64_t B = std::max<int64_t>(1, options.maxBatch);
   options_.maxBatch = B;
   capacity_ = roundUp(std::max<int64_t>(options.context, 1), kKeyTile);
+  if (options.draft > 0) {
+    if (!model.mtp())
+      throw std::runtime_error(
+          "the model holds no multi-token prediction block to draft with");
+    if (B < 2)
+      throw std::runtime_error(
+          "drafting needs micro-batches of two tokens or more");
+    draft_ = std::min({options.draft, kMaxDraft, B - 1});
+    specRows_ = draft_ + 1;
+    // A captured step holds no row of the MTP block.
+    useGraph_ = false;
+  }
 
   const int64_t E = hp_.nEmbd, hc = hp_.hc, hcE = hc * E;
   const int64_t D = hp_.headDim;
@@ -167,12 +198,20 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     }
   }
   loWidth = std::max(loWidth, model.headDown.ne[1]);
+  if (draft_ > 0) {
+    const Qwen4Mtp &m = model.mtp();
+    loWidth = std::max({loWidth, m.layer.hcAttnDownInject.ne[1],
+                        m.layer.hcFfnDownInject.ne[1], m.headDown.ne[1]});
+    mtpSlot_ = attention++;
+  }
 
   ops_ = std::make_unique<Ops>(stream_, B,
                                std::max({hcE, hp_.ssmInner, hp_.nHead * D, E}));
 
+  const int64_t windowFloats = (hp_.ssmConv - 1) * convChannels;
+  convSlab_ = alloc<float>(recurrent * windowFloats);
   for (int64_t i = 0; i < recurrent; ++i) {
-    convState_.push_back(alloc<float>((hp_.ssmConv - 1) * convChannels));
+    convState_.push_back(convSlab_ + i * windowFloats);
     ssmState_.push_back(alloc<float>(Hv * Ds * Ds));
   }
   for (int64_t i = 0; i < attention; ++i) {
@@ -183,9 +222,9 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     pleState_ = alloc<float>((hp_.pleConv - 1) * hp_.pleNgram * hcE);
 
   tokens_ = alloc<int32_t>(B);
-  pos_ = alloc<int64_t>(1);
-  HIPEP_HIP(
-      hipHostMalloc(reinterpret_cast<void **>(&stagePos_), sizeof(int64_t)));
+  pos_ = alloc<int64_t>(kStepRows);
+  HIPEP_HIP(hipHostMalloc(reinterpret_cast<void **>(&stagePos_),
+                          kStepRows * sizeof(int64_t)));
   HIPEP_HIP(hipHostMalloc(reinterpret_cast<void **>(&stageTokens_),
                           B * sizeof(int32_t)));
   HIPEP_HIP(
@@ -226,6 +265,8 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   for (const Qwen4Layer &L : model.layers())
     if (!L.recurrent && !L.idxQ)
       qsa_ = false;
+  if (draft_ > 0 && !model.mtp().layer.idxQ)
+    qsa_ = false;
   if (qsa_)
     qsaBudget_ = hp_.indexerTopK / kpool;
   // The dense kernel's rows: with QSA, a micro-batch whose last token sees
@@ -309,6 +350,8 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   }
   logitRows_ = std::min(B, kLogitRows);
   logits_ = alloc<float>(logitRows_ * hp_.nVocab);
+  if (draft_ > 0)
+    setUpDrafts();
   reset();
 }
 
@@ -328,6 +371,8 @@ Qwen4Engine::~Qwen4Engine() {
         static_cast<void *>(stagePle_)})
     if (p)
       (void)hipHostFree(p);
+  for (void *p : pinned_)
+    (void)hipHostFree(p);
   for (void *p : allocations_)
     (void)hipFree(p);
   if (stream_)
@@ -356,9 +401,13 @@ void Qwen4Engine::reset() {
     HIPEP_HIP(hipMemsetAsync(
         pleState_, 0, (hp_.pleConv - 1) * hp_.pleNgram * hp_.hc * hp_.nEmbd * 4,
         stream_));
+  if (carry_)
+    HIPEP_HIP(hipMemsetAsync(carry_, 0, hp_.hc * hp_.nEmbd * 4, stream_));
   HIPEP_HIP(hipStreamSynchronize(stream_));
   position_ = 0;
   history_.clear();
+  specPending_ = 0;
+  draftPos_ = -1;
 }
 
 void Qwen4Engine::decode(const int32_t *tokens, int64_t n, int64_t logitsFrom,
@@ -366,6 +415,7 @@ void Qwen4Engine::decode(const int32_t *tokens, int64_t n, int64_t logitsFrom,
   if (position_ + n > capacity_)
     throw std::runtime_error("the sequence would pass the context of " +
                              std::to_string(capacity_) + " tokens");
+  draftPos_ = -1; // the pending drafts follow a token this does not run
   // Attention is dense: what QSA computes while its budget holds every cell a
   // query sees, an approximation of it past that.
   if (!qsa_ && !qsaWarned_ && hp_.indexerKpool > 0 &&
@@ -504,7 +554,8 @@ void Qwen4Engine::hcMix(const float *res, const Tensor &norm,
     return;
   }
   // A few tokens: both products read Q8_0 in place, their epilogues fused.
-  if (T <= 4 && downInject.type == kQ8_0 && up.type == kQ8_0) {
+  if (T <= kernels::kHcFusedRows && downInject.type == kQ8_0 &&
+      up.type == kQ8_0) {
     {
       HIPEP_PROFILE("hc.down");
       HIPEP_HIP(kernels::hcDownQ8_0(stream_, xn_, downInject.data, lo_, injw, T,
@@ -608,10 +659,10 @@ void Qwen4Engine::ple(const Qwen4Layer &L, int64_t T) {
   HIPEP_HIP(kernels::rmsNormRows(stream_, pleGated_, E,
                                  static_cast<const float *>(L.pleNormConv.data),
                                  hc, xn_, E, T * hc, E, hp_.rmsEps));
-  HIPEP_HIP(
-      kernels::causalConvSilu(stream_, xn_, hcE, pleState_,
-                              static_cast<const float *>(L.pleConv1d.data),
-                              pleConv_, T, hcE, hp_.pleConv, hp_.pleNgram));
+  HIPEP_HIP(kernels::causalConvSilu(
+      stream_, xn_, hcE, pleState_,
+      static_cast<const float *>(L.pleConv1d.data), pleConv_, T, hcE,
+      hp_.pleConv, hp_.pleNgram, spec_ ? specPleIn_ : nullptr));
   HIPEP_HIP(kernels::add3(stream_, res_, pleGated_, pleConv_, T * hcE));
 }
 
@@ -650,6 +701,17 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
     product(cur_, curHalf(), q8, L.betaAlpha, ba_, T);
   }
   const int64_t window = hp_.ssmConv - 1;
+  // A speculative pass (a few tokens) leaves the window and the state as they
+  // are and keeps, per layer, what commit() advances them by: the
+  // convolution's inputs and the rule's.
+  float *conv = conv_, *decay = decay_, *beta = betaRaw_, *pending = nullptr;
+  if (spec_) {
+    const int64_t at = slot * specRows_;
+    conv = specConv_ + at * convChannels;
+    decay = specDecay_ + at * Hv;
+    beta = specBeta_ + at * Hv;
+    pending = specConvIn_ + at * convChannels;
+  }
   // Rows t0..t0 + n through the convolution, the rule and the gated norm.
   // The convolution's and the rule's outputs are those rows' only, at the
   // front of their buffers.
@@ -658,8 +720,8 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
       HIPEP_PROFILE(stages ? "gdn.conv" : nullptr);
       const float *w = static_cast<const float *>(L.conv1d.data);
       const float *in = qkvz_ + t0 * width;
-      void *convOut = chunked ? conv16_ : static_cast<void *>(conv_);
-      if (n >= window)
+      void *convOut = chunked ? conv16_ : static_cast<void *>(conv);
+      if (n >= window && !pending)
         HIPEP_HIP(kernels::causalConvSiluTokens(
             stream_,
             halfProj ? static_cast<const void *>(qkvz16 + t0 * width) : in,
@@ -667,20 +729,21 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
             convChannels, hp_.ssmConv, 1));
       else
         HIPEP_HIP(kernels::causalConvSilu(stream_, in, width, convState_[slot],
-                                          w, conv_, n, convChannels,
-                                          hp_.ssmConv, 1));
+                                          w, conv, n, convChannels, hp_.ssmConv,
+                                          1, pending));
     }
     {
       HIPEP_PROFILE(stages ? "gdn.rule" : nullptr);
       float *state = ssmState_[slot];
       HIPEP_KERNEL(hip_gated_delta_net(
-          stream_, chunked ? conv16_ : static_cast<void *>(conv_),
-          decay_ + t0 * Hv, betaRaw_ + t0 * Hv, nullptr, state,
+          stream_, chunked ? conv16_ : static_cast<void *>(conv),
+          decay + t0 * Hv, beta + t0 * Hv, nullptr, state,
           static_cast<const float *>(L.ssmALog.data),
           static_cast<const float *>(L.ssmDt.data),
-          chunked ? gdnOut16_ : static_cast<void *>(gdnOut_), state, n, 1, Hk,
-          Hv, D, D, 1.0f / std::sqrt(static_cast<float>(D)), chunked ? 2 : 4, 0,
-          0, nullptr));
+          chunked ? gdnOut16_ : static_cast<void *>(gdnOut_),
+          spec_ ? ssmAlt_[slot] : state, n, 1, Hk, Hv, D, D,
+          1.0f / std::sqrt(static_cast<float>(D)), chunked ? 2 : 4, 0, 0,
+          nullptr));
     }
     HIPEP_PROFILE(stages ? "gdn.norm" : nullptr);
     // z: the last Hv*D columns of the fused projection.
@@ -696,7 +759,7 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
         halfProj, width, static_cast<const float *>(L.ssmNorm.data), y, half, n,
         Hv, D, hp_.rmsEps));
   };
-  HIPEP_HIP(kernels::splitGates(stream_, ba_, decay_, betaRaw_, T, Hv));
+  HIPEP_HIP(kernels::splitGates(stream_, ba_, decay, beta, T, Hv));
   if (T < 2 * kRuleRows) {
     rows(0, T, /*stages=*/true);
   } else {
@@ -715,23 +778,25 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
 }
 
 void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
-                            bool oneToken) {
+                            bool oneToken, bool keysOnly) {
   const int64_t H = hp_.nHead, G = hp_.nHeadKv, D = hp_.headDim;
   const int64_t pos0 = position_;
   {
     HIPEP_PROFILE("attn.proj");
     // wq's rows hold each head's query, then its gate.
     const void *q8 = quantizeCur(T);
-    product(cur_, curHalf(), q8, L.wq, qfull_, T);
+    if (!keysOnly)
+      product(cur_, curHalf(), q8, L.wq, qfull_, T);
     product(cur_, curHalf(), q8, L.wk, kraw_, T);
     product(cur_, curHalf(), q8, L.wv, vraw_, T);
   }
   {
     HIPEP_PROFILE("attn.normrope");
-    HIPEP_HIP(kernels::headNormRope(stream_, qfull_, H * D * 2, D * 2,
-                                    static_cast<const float *>(L.qNorm.data),
-                                    qrot_, false, false, H * D, T, H, D,
-                                    hp_.nRot, pos_, hp_.ropeBase, hp_.rmsEps));
+    if (!keysOnly)
+      HIPEP_HIP(kernels::headNormRope(
+          stream_, qfull_, H * D * 2, D * 2,
+          static_cast<const float *>(L.qNorm.data), qrot_, false, false, H * D,
+          T, H, D, hp_.nRot, pos_, hp_.ropeBase, hp_.rmsEps));
     HIPEP_HIP(kernels::headNormRope(stream_, kraw_, G * D, D,
                                     static_cast<const float *>(L.kNorm.data),
                                     kCache_[slot], true, true, G * D, T, G, D,
@@ -743,16 +808,45 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
       HIPEP_HIP(qsa::poolValues(stream_, vCache_[slot], vPool_[slot], pos_, T,
                                 capacity_, G, D, hp_.indexerKpool));
   }
+  if (keysOnly) {
+    if (qsa_)
+      indexer(L, slot, T, /*select=*/false);
+    return;
+  }
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  const int64_t kpool = hp_.indexerKpool;
   // A micro-batch whose every token sees at most the budget's pools attends
   // to every cell before it: the dense kernel computes exactly that. A
   // one-token step's variant was chosen by forward() (stepSelects_).
   const bool select =
-      qsa_ &&
-      (oneToken ? stepSelects_ : (pos0 + T) / hp_.indexerKpool > qsaBudget_);
+      qsa_ && (oneToken ? stepSelects_ : (pos0 + T) / kpool > qsaBudget_);
   if (qsa_)
     indexer(L, slot, T, select);
-  if (select) {
+  if (!oneToken && T <= kStepRows) {
+    // A few tokens each attend as their steps do: both kernels' key tiles go
+    // by the tokens they are given together, and with them the rounding of
+    // their half-precision terms. The tokens of at most the budget's pools
+    // are the dense kernel's, a call each; the rest have a workgroup each.
+    const int64_t dense =
+        qsa_ ? std::clamp<int64_t>((qsaBudget_ + 1) * kpool - 1 - pos0, 0, T)
+             : T;
+    HIPEP_PROFILE(dense < T ? "qsa.attend" : "attn.dense");
+    if (dense > 0)
+      HIPEP_HIP(kernels::causalMask(stream_, mask_, dense, capacity_, pos_));
+    for (int64_t t = 0; t < dense; ++t)
+      HIPEP_KERNEL(hip_token_major_gqa(
+          stream_, qrot_ + t * H * D, kCache_[slot], vCache_[slot],
+          static_cast<const uint16_t *>(mask_) + t * capacity_,
+          attnOut_ + t * H * D, 1, 1, H, G, capacity_, pos_ + t, 1, D, 1, scale,
+          nullptr, attnScratch_, attnScratchBytes_));
+    if (dense < T)
+      HIPEP_HIP(qsa::attend(
+          stream_, qrot_ + dense * H * D, kCache_[slot], vCache_[slot],
+          vPool_.empty() ? nullptr : vPool_[slot], qsaSel_ + dense * qsaWords_,
+          qsaWords_, pos_ + dense, T - dense, H, G, D, kpool, qsaBudget_, scale,
+          attnOut_ + dense * H * D,
+          /*alone=*/true));
+  } else if (select) {
     HIPEP_PROFILE("qsa.attend");
     HIPEP_HIP(qsa::attend(stream_, qrot_, kCache_[slot], vCache_[slot],
                           vPool_.empty() ? nullptr : vPool_[slot], qsaSel_,
@@ -826,6 +920,20 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
   const bool grouped = cur16_ && T >= kGroupedMoeTokens &&
                        moe::supported(L.gateExps.type, L.upExps.type,
                                       L.downExps.type, E, F, hp_.nExpert);
+  const int gateFormat = formatOf(L.gateExps), upFormat = formatOf(L.upExps);
+  const int downFormat = formatOf(L.downExps);
+  // Gate and up of one format share the expert-sorted activations.
+  const bool sorted =
+      !grouped && moeWorkspace_ && gateFormat == upFormat &&
+      hip_kquant_mmq_moe_is_supported(T, kUsed, hp_.nExpert, F, E, gateFormat);
+  // The Q4_K and Q5_K products read a sum of each activation block, which
+  // one row holds as an integer and several rounded to binary16. A few
+  // tokens' routed products read integers as well, so that a token's output
+  // is the one it has alone in a pass (kStepRows). The shared expert reads
+  // the same blocks: only when its formats read no sums.
+  const bool integerSums = !grouped && !sorted && T > 1 && T <= kStepRows &&
+                           !readsSums(L.gateShexp.type) &&
+                           !readsSums(L.upShexp.type);
   {
     HIPEP_PROFILE("moe.router");
     if (cur16_ && T >= kGroupedMoeTokens && !curHalf_) {
@@ -842,10 +950,8 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
       HIPEP_HIP(moe::group(stream_, ids_, moeRows_, moeCounts_, moeRecords_, T,
                            kUsed, hp_.nExpert, options_.maxBatch));
     else
-      ops_->quantize(curFloat(T), curQ8_, T, E);
+      ops_->quantize(curFloat(T), curQ8_, T, E, integerSums);
   }
-  const int gateFormat = formatOf(L.gateExps), upFormat = formatOf(L.upExps);
-  const int downFormat = formatOf(L.downExps);
   if (grouped) {
     {
       HIPEP_PROFILE("moe.gate_up");
@@ -860,10 +966,7 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
                         T, kUsed, hp_.nExpert, E, F, options_.maxBatch));
   } else {
     HIPEP_PROFILE("moe.gate_up");
-    // Gate and up of one format share the expert-sorted activations.
-    if (moeWorkspace_ && gateFormat == upFormat &&
-        hip_kquant_mmq_moe_is_supported(T, kUsed, hp_.nExpert, F, E,
-                                        gateFormat)) {
+    if (sorted) {
       HIPEP_KERNEL(hip_kquant_mmq_moe_prepare(
           stream_, curQ8_, ids_, T, 1, kUsed, hp_.nExpert, E, gateFormat,
           moeWorkspace_, ops_->errorFlag()));
@@ -877,10 +980,13 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
                                       expertHidden_, T * kUsed * F,
                                       HIP_KQUANT_GLU_SILU));
     } else {
-      HIPEP_KERNEL(hip_kquant_mul_mat_id_swiglu_q8_1(
-          stream_, curQ8_, L.gateExps.data, L.upExps.data, ids_, expertHidden_,
-          T, 1, kUsed, hp_.nExpert, F, E, gateFormat, upFormat, nullptr,
-          nullptr, 1.0f, 0.0f, 0.0f, ops_->errorFlag()));
+      const auto swiglu = integerSums
+                              ? hip_kquant_mul_mat_id_swiglu_q8_1_integer_sums
+                              : hip_kquant_mul_mat_id_swiglu_q8_1;
+      HIPEP_KERNEL(swiglu(stream_, curQ8_, L.gateExps.data, L.upExps.data, ids_,
+                          expertHidden_, T, 1, kUsed, hp_.nExpert, F, E,
+                          gateFormat, upFormat, nullptr, nullptr, 1.0f, 0.0f,
+                          0.0f, ops_->errorFlag()));
     }
   }
   if (!grouped) {
@@ -949,15 +1055,15 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
   }
 }
 
-void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
-                          float *logitsHost) {
+void Qwen4Engine::stage(const int32_t *tokens, int64_t T) {
   history_.insert(history_.end(), tokens, tokens + T);
 
   // Stage what the step reads from the host; the copies are in stream order
   // ahead of the work, captured or not.
-  *stagePos_ = position_;
+  for (int64_t t = 0; t < kStepRows; ++t)
+    stagePos_[t] = position_ + t;
   std::copy(tokens, tokens + T, stageTokens_);
-  HIPEP_HIP(hipMemcpyAsync(pos_, stagePos_, sizeof(int64_t),
+  HIPEP_HIP(hipMemcpyAsync(pos_, stagePos_, kStepRows * sizeof(int64_t),
                            hipMemcpyHostToDevice, stream_));
   HIPEP_HIP(hipMemcpyAsync(tokens_, stageTokens_, T * sizeof(int32_t),
                            hipMemcpyHostToDevice, stream_));
@@ -968,10 +1074,14 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
     HIPEP_HIP(hipMemcpyAsync(pleIdx_, stagePle_, rows.size() * sizeof(int32_t),
                              hipMemcpyHostToDevice, stream_));
   }
-
-  const bool wantLogits = logitsHost && logitsFrom < T;
   // A one-token step selects once its token sees more pools than the budget.
   stepSelects_ = qsa_ && (position_ + 1) / hp_.indexerKpool > qsaBudget_;
+}
+
+void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
+                          float *logitsHost) {
+  stage(tokens, T);
+  const bool wantLogits = logitsHost && logitsFrom < T;
   if (T == 1 && wantLogits && useGraph_) {
     // The first step of a variant runs eagerly, so lazily initialized kernels
     // set up before its capture; later steps replay its graph.
@@ -994,12 +1104,17 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
   } else {
     run(T, wantLogits ? logitsFrom : T, /*oneToken=*/T == 1, logitsHost);
   }
+  // The MTP block's rows for these tokens: each reads the streams after the
+  // token before it, the first the row carried from the pass before.
+  if (draft_ > 0)
+    mtpRows(tokens_, carry_, res_, res_ + (T - 1) * hp_.hc * hp_.nEmbd, T,
+            position_, pos_, /*predict=*/false);
   HIPEP_HIP(hipStreamSynchronize(stream_));
   position_ += T;
 }
 
 void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
-                      float *logitsHost) {
+                      float *logitsHost, int32_t *top) {
   const int64_t E = hp_.nEmbd, hc = hp_.hc, hcE = hc * E;
   {
     HIPEP_PROFILE("embed");
@@ -1054,8 +1169,8 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
   }
 
   // The final mixer is the output norm; only the rows asked for go on, as
-  // many at a time as logits_ holds.
-  if (logitsFrom < T)
+  // many at a time as logits_ holds. The MTP block reads every row's streams.
+  if (logitsFrom < T || draft_ > 0)
     streamsToFloat(T);
   for (int64_t r = logitsFrom; r < T; r += logitRows_) {
     const int64_t n = std::min(logitRows_, T - r);
@@ -1065,6 +1180,9 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
       HIPEP_PROFILE("head.output");
       ops_->matmul(cur_, model_.output, logits_, n);
     }
+    if (top)
+      HIPEP_HIP(draft::pick(stream_, logits_, n, hp_.nVocab, nullptr,
+                            top + (r - logitsFrom), nullptr));
     if (logitsHost)
       HIPEP_HIP(hipMemcpyAsync(logitsHost + (r - logitsFrom) * hp_.nVocab,
                                logits_, n * hp_.nVocab * sizeof(float),

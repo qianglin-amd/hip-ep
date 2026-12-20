@@ -316,8 +316,9 @@ template <int D, int R, int KPOOL>
 __global__ void __launch_bounds__(kAttendThreads)
     attendKernel(const float *q, const __half *kCache, const __half *vCache,
                  const uint32_t *sel, int64_t words, const int64_t *pos,
-                 int64_t T, int64_t H, int64_t G, float scale, float *out) {
-  constexpr int TT = kAttendRows / R;
+                 int64_t T, int64_t H, int64_t G, float scale, float *out,
+                 int groupTokens) {
+  constexpr int TT = kAttendRows / R; // the most tokens of a workgroup
   constexpr int Q = D / 4;                     // values a thread holds
   constexpr int KEYS = kBatchPools * KPOOL;
   __shared__ __half ks[KEYS][D + 8];
@@ -327,10 +328,10 @@ __global__ void __launch_bounds__(kAttendThreads)
   __shared__ int32_t counts[kAttendThreads];
   __shared__ int32_t listSize;
 
-  const int64_t t0 = static_cast<int64_t>(blockIdx.x) * TT;
+  const int64_t t0 = static_cast<int64_t>(blockIdx.x) * groupTokens;
   const int64_t g = blockIdx.y;
   const int64_t pos0 = *pos;
-  const int64_t tokens = min(static_cast<int64_t>(TT), T - t0);
+  const int64_t tokens = min(static_cast<int64_t>(groupTokens), T - t0);
   const int64_t rFirst = pos0 + t0, rLast = rFirst + tokens - 1;
   const int64_t P = rLast / KPOOL + 1;        // pools up to rLast's
   const int64_t tailFrom = rFirst / KPOOL;
@@ -490,9 +491,10 @@ __device__ __forceinline__ _Float16 saturateHalf(float v) {
   return static_cast<_Float16>(fminf(fmaxf(v, -65504.0f), 65504.0f));
 }
 
-// The WMMA kernel: a workgroup takes two consecutive tokens' R = 8 query
-// heads of one KV head - a 16-row tile - over the union of the two tokens'
-// selections and the tails' pools, masked per token, four pools (16 keys) a
+// The WMMA kernel: a workgroup takes two consecutive tokens' (or, with
+// groupTokens 1, one token's) R = 8 query heads of one KV head - a 16-row
+// tile - over the union of the two tokens' selections and the tails' pools,
+// masked per token, four pools (16 keys) a
 // step. It is a pipeline of two waves, so that Q and the output each have a
 // wave's registers and the caches are read in place.
 //
@@ -505,7 +507,8 @@ __device__ __forceinline__ _Float16 saturateHalf(float v) {
 __global__ void __launch_bounds__(64)
     attendPairKernel(const float *q, const __half *kCache, const __half *vPool,
                      const uint32_t *sel, int64_t words, const int64_t *pos,
-                     int64_t T, int64_t H, int64_t G, float scale, float *out) {
+                     int64_t T, int64_t H, int64_t G, float scale, float *out,
+                     int groupTokens) {
 #if !defined(__HIP_DEVICE_COMPILE__) || (HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12)
   constexpr int D = 256, R = 8, KPOOL = 4;
   // Entry: the pool, bit 24 + j set when token j selected it.
@@ -519,9 +522,9 @@ __global__ void __launch_bounds__(64)
 
   const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int col = lane % 16, half = lane / 16;
-  const int64_t t0 = static_cast<int64_t>(blockIdx.x) * 2;
+  const int64_t t0 = static_cast<int64_t>(blockIdx.x) * groupTokens;
   const int64_t g = blockIdx.y;
-  const int tokens = static_cast<int>(min<int64_t>(2, T - t0));
+  const int tokens = static_cast<int>(min<int64_t>(groupTokens, T - t0));
   const int64_t rFirst = *pos + t0, rLast = rFirst + tokens - 1;
   const int64_t rowStride = G * D;
 
@@ -766,29 +769,31 @@ hipError_t attend(hipStream_t s, const float *q, const void *kCache,
                   const void *vCache, const void *vPool, const uint32_t *sel,
                   int64_t words, const int64_t *pos, int64_t T, int64_t H,
                   int64_t G, int64_t D, int64_t kpool, int64_t budget,
-                  float scale, float *out) {
+                  float scale, float *out, bool alone) {
   if (D != 256 || H / G != 8 || kpool != 4 || H % G != 0)
     return hipErrorInvalidValue;
   (void)hipGetLastError();
   if (vPool && useWmma() && budget <= kPairBudget) {
+    const int groupTokens = alone ? 1 : 2;
     hipLaunchKernelGGL(attendPairKernel,
-                       dim3(static_cast<unsigned>(ceilDiv(T, 2)),
+                       dim3(static_cast<unsigned>(ceilDiv(T, groupTokens)),
                             static_cast<unsigned>(G)),
                        dim3(64), 0, s, q, static_cast<const __half *>(kCache),
                        static_cast<const __half *>(vPool), sel, words, pos, T,
-                       H, G, scale, out);
+                       H, G, scale, out, groupTokens);
     return hipGetLastError();
   }
   constexpr int TT = kAttendRows / 8;
   if (TT * (budget + 1) > kMaxPools)
     return hipErrorInvalidValue;
+  const int groupTokens = alone ? 1 : TT;
   hipLaunchKernelGGL((attendKernel<256, 8, 4>),
-                     dim3(static_cast<unsigned>(ceilDiv(T, TT)),
+                     dim3(static_cast<unsigned>(ceilDiv(T, groupTokens)),
                           static_cast<unsigned>(G)),
                      dim3(kAttendThreads), 0, s, q,
                      static_cast<const __half *>(kCache),
                      static_cast<const __half *>(vCache), sel, words, pos, T, H,
-                     G, scale, out);
+                     G, scale, out, groupTokens);
   return hipGetLastError();
 }
 

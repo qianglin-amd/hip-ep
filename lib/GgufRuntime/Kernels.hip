@@ -124,7 +124,6 @@ __global__ void hcLowRankKernel(const float *x, int64_t ld, float *lo,
 
 // A Q8_0 block: an F16 scale, then 32 int8 values, 34 bytes 2-aligned.
 constexpr int kQ8_0Bytes = 34;
-constexpr int kHcMaxTokens = 4;
 
 // The dot product of a Q8_0 block's values with 32 floats (16-aligned).
 __device__ inline float q8_0Dot(const uint8_t *block, const float *x) {
@@ -143,7 +142,10 @@ __device__ inline float q8_0Dot(const uint8_t *block, const float *x) {
   return sum * d;
 }
 
-// Block c: column c over K split between the block's threads.
+// Block c: column c over K split between the block's threads. MaxTokens
+// bounds T: a token's sums are the same whatever the bound, and a step of
+// one token does not carry the registers of eight.
+template <int MaxTokens>
 __global__ void hcDownQ8_0Kernel(const float *xn, const uint8_t *w, float *lo,
                                  float *injw, int64_t T, int64_t K,
                                  int64_t lowRank, int64_t hc, float scale) {
@@ -151,12 +153,12 @@ __global__ void hcDownQ8_0Kernel(const float *xn, const uint8_t *w, float *lo,
   const int64_t c = blockIdx.x;
   const int64_t blocks = K / 32;
   const uint8_t *row = w + c * blocks * kQ8_0Bytes;
-  float acc[kHcMaxTokens] = {};
+  float acc[MaxTokens] = {};
   for (int64_t b = threadIdx.x; b < blocks; b += blockDim.x)
-    for (int m = 0; m < kHcMaxTokens; ++m)
+    for (int m = 0; m < MaxTokens; ++m)
       if (m < T)
         acc[m] += q8_0Dot(row + b * kQ8_0Bytes, xn + m * K + b * 32);
-  for (int m = 0; m < kHcMaxTokens; ++m) {
+  for (int m = 0; m < MaxTokens; ++m) {
     if (m >= T)
       break;
     const float v = blockSum(acc[m], scratch) * scale;
@@ -174,11 +176,12 @@ __global__ void hcDownQ8_0Kernel(const float *xn, const uint8_t *w, float *lo,
 constexpr int kHcUpColumns = 8;
 constexpr int kHcUpThreadsPerRow = 8;
 
+template <int MaxTokens>
 __global__ void hcUpMixQ8_0Kernel(const float *lo, const uint8_t *w,
                                   const float *xn, float *out, int64_t T,
                                   int64_t hc, int64_t E, int64_t lowRank) {
   // gates [token][stream][column]
-  __shared__ float gates[kHcMaxTokens][8][kHcUpColumns];
+  __shared__ float gates[MaxTokens][8][kHcUpColumns];
   const int64_t e0 = static_cast<int64_t>(blockIdx.x) * kHcUpColumns;
   const int64_t blocks = lowRank / 32;
   const int rowsPerPass = blockDim.x / kHcUpThreadsPerRow;
@@ -188,15 +191,15 @@ __global__ void hcUpMixQ8_0Kernel(const float *lo, const uint8_t *w,
     const int stream = r / kHcUpColumns;
     const int col = r % kHcUpColumns;
     const int64_t e = e0 + col;
-    float acc[kHcMaxTokens] = {};
+    float acc[MaxTokens] = {};
     if (e < E) {
       const uint8_t *row = w + (stream * E + e) * blocks * kQ8_0Bytes;
       for (int64_t b = part; b < blocks; b += kHcUpThreadsPerRow)
-        for (int m = 0; m < kHcMaxTokens; ++m)
+        for (int m = 0; m < MaxTokens; ++m)
           if (m < T)
             acc[m] += q8_0Dot(row + b * kQ8_0Bytes, lo + m * lowRank + b * 32);
     }
-    for (int m = 0; m < kHcMaxTokens; ++m) {
+    for (int m = 0; m < MaxTokens; ++m) {
       float v = acc[m];
       for (int offset = kHcUpThreadsPerRow / 2; offset > 0; offset /= 2)
         v += __shfl_xor(v, offset);
@@ -610,7 +613,7 @@ constexpr int kMaxConvState = 64;
 __global__ void causalConvSiluKernel(const float *x, int64_t xStride,
                                      float *state, const float *w, float *out,
                                      int64_t T, int64_t C, int64_t K,
-                                     int64_t dilation) {
+                                     int64_t dilation, float *pending) {
   const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (c >= C)
     return;
@@ -624,6 +627,11 @@ __global__ void causalConvSiluKernel(const float *x, int64_t xStride,
     for (int64_t j = 0; j < K; ++j)
       acc += wc[j] * xv(t + j * dilation);
     out[t * C + c] = siluf(acc);
+  }
+  if (pending) {
+    for (int64_t t = 0; t < T; ++t)
+      pending[t * C + c] = x[t * xStride + c];
+    return;
   }
   // Each new row reads a later position than it writes, so ascending order
   // never reads a row it already replaced.
@@ -921,25 +929,34 @@ hipError_t hcLowRank(hipStream_t s, const float *x, int64_t ld, float *lo,
 hipError_t hcDownQ8_0(hipStream_t s, const float *xn, const void *w, float *lo,
                       float *injw, int64_t T, int64_t N, int64_t K,
                       int64_t lowRank, int64_t hc, float scale) {
-  if (T > kHcMaxTokens || K % 32 != 0)
+  if (T > kHcFusedRows || K % 32 != 0)
     return hipErrorInvalidValue;
+  const dim3 grid(static_cast<unsigned>(N));
+  const uint8_t *weight = static_cast<const uint8_t *>(w);
   (void)hipGetLastError();
-  hipLaunchKernelGGL(hcDownQ8_0Kernel, dim3(static_cast<unsigned>(N)),
-                     dim3(kBlock), 0, s, xn, static_cast<const uint8_t *>(w),
-                     lo, injw, T, K, lowRank, hc, scale);
+  if (T <= 4)
+    hipLaunchKernelGGL(hcDownQ8_0Kernel<4>, grid, dim3(kBlock), 0, s, xn,
+                       weight, lo, injw, T, K, lowRank, hc, scale);
+  else
+    hipLaunchKernelGGL(hcDownQ8_0Kernel<kHcFusedRows>, grid, dim3(kBlock), 0,
+                       s, xn, weight, lo, injw, T, K, lowRank, hc, scale);
   return launched();
 }
 
 hipError_t hcUpMixQ8_0(hipStream_t s, const float *lo, const void *w,
                        const float *xn, float *out, int64_t T, int64_t hc,
                        int64_t E, int64_t lowRank) {
-  if (T > kHcMaxTokens || hc > 8 || lowRank % 32 != 0)
+  if (T > kHcFusedRows || hc > 8 || lowRank % 32 != 0)
     return hipErrorInvalidValue;
+  const dim3 grid(static_cast<unsigned>((E + kHcUpColumns - 1) / kHcUpColumns));
+  const uint8_t *weight = static_cast<const uint8_t *>(w);
   (void)hipGetLastError();
-  hipLaunchKernelGGL(hcUpMixQ8_0Kernel,
-                     dim3(static_cast<unsigned>((E + kHcUpColumns - 1) / kHcUpColumns)),
-                     dim3(kBlock), 0, s, lo, static_cast<const uint8_t *>(w), xn,
-                     out, T, hc, E, lowRank);
+  if (T <= 4)
+    hipLaunchKernelGGL(hcUpMixQ8_0Kernel<4>, grid, dim3(kBlock), 0, s, lo,
+                       weight, xn, out, T, hc, E, lowRank);
+  else
+    hipLaunchKernelGGL(hcUpMixQ8_0Kernel<kHcFusedRows>, grid, dim3(kBlock), 0,
+                       s, lo, weight, xn, out, T, hc, E, lowRank);
   return launched();
 }
 
@@ -1054,12 +1071,13 @@ hipError_t sharedExpertCombine(hipStream_t s, const float *cur,
 
 hipError_t causalConvSilu(hipStream_t s, const float *x, int64_t xStride,
                           float *state, const float *w, float *out, int64_t T,
-                          int64_t C, int64_t K, int64_t dilation) {
+                          int64_t C, int64_t K, int64_t dilation,
+                          float *pending) {
   if ((K - 1) * dilation > kMaxConvState)
     return hipErrorInvalidValue;
   (void)hipGetLastError();
   hipLaunchKernelGGL(causalConvSiluKernel, dim3(blocksFor(C)), dim3(kBlock), 0,
-                     s, x, xStride, state, w, out, T, C, K, dilation);
+                     s, x, xStride, state, w, out, T, C, K, dilation, pending);
   return launched();
 }
 

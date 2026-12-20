@@ -32,8 +32,12 @@ Ops::~Ops() {
   (void)hipFree(errorFlag_);
 }
 
-void Ops::quantize(const float *act, void *q8, int64_t M, int64_t K) {
-  HIPEP_KERNEL(hip_quantize_q8_1(stream_, act, q8, M, K, 1));
+void Ops::quantize(const float *act, void *q8, int64_t M, int64_t K,
+                   bool integerSums) {
+  if (integerSums)
+    HIPEP_KERNEL(hip_quantize_q8_1_integer_sums(stream_, act, q8, M, K, 1));
+  else
+    HIPEP_KERNEL(hip_quantize_q8_1(stream_, act, q8, M, K, 1));
 }
 
 void Ops::matmul(const float *act, const void *q8, const Tensor &w, float *out,

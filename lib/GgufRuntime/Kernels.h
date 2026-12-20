@@ -35,18 +35,22 @@ hipError_t hcLowRank(hipStream_t s, const float *x, int64_t ld, float *lo,
                      float *injw, int64_t T, int64_t lowRank, int64_t hc,
                      float scale);
 
+// The most tokens the fused hyper-connection kernels below take.
+constexpr int kHcFusedRows = 8;
+
 // A few tokens' hyper-connection low-rank product read straight from Q8_0
 // blocks: column c of xn [T, K] * w^T, w [N, K] Q8_0, times `scale`, is
 // SiLU'd into lo [T, lowRank] (c < lowRank) or made 2 * sigmoid into
-// injw [T, hc] (the next hc columns; none when injw is null). T <= 4.
+// injw [T, hc] (the next hc columns; none when injw is null).
+// T <= kHcFusedRows.
 hipError_t hcDownQ8_0(hipStream_t s, const float *xn, const void *w, float *lo,
                       float *injw, int64_t T, int64_t N, int64_t K,
                       int64_t lowRank, int64_t hc, float scale);
 
 // A few tokens' hyper-connection gate and stream mix in one pass:
 // gate [T, hc*E] = lo [T, lowRank] * w^T for w [hc*E, lowRank] Q8_0, then
-// out [T, E] = mean over the streams of xn * sigmoid(gate). T <= 4, hc <= 8,
-// lowRank a multiple of 32.
+// out [T, E] = mean over the streams of xn * sigmoid(gate). T <= kHcFusedRows,
+// hc <= 8, lowRank a multiple of 32.
 hipError_t hcUpMixQ8_0(hipStream_t s, const float *lo, const void *w,
                        const float *xn, float *out, int64_t T, int64_t hc,
                        int64_t E, int64_t lowRank);
@@ -87,10 +91,13 @@ hipError_t sharedExpertCombine(hipStream_t s, const float *cur,
 // A depthwise causal convolution, then SiLU, over the virtual sequence
 // [state | x]: out [T, C] at t = SiLU(sum_j w[c, j] * x_v[t + j * dilation]).
 // x's rows are xStride floats apart; state [(K - 1) * dilation, C] holds the
-// previous inputs, oldest first, and is advanced by the T new ones.
+// previous inputs, oldest first, and is advanced by the T new ones - unless
+// `pending` [T, C] is not null: the state is then left as it is and the new
+// inputs go there, for draft::advanceWindows to advance it by some of them.
 hipError_t causalConvSilu(hipStream_t s, const float *x, int64_t xStride,
                           float *state, const float *w, float *out, int64_t T,
-                          int64_t C, int64_t K, int64_t dilation);
+                          int64_t C, int64_t K, int64_t dilation,
+                          float *pending = nullptr);
 
 // The same convolution over all tokens at once, for T >= (K - 1) * dilation
 // (the new state is then the last inputs alone); x and out are F32 or F16,

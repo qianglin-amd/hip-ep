@@ -286,109 +286,161 @@ std::unique_ptr<Qwen4Model> Qwen4Model::load(const std::string &path,
   model->layers_.resize(hp.nLayer);
   for (int64_t il = 0; il < hp.nLayer; ++il) {
     Qwen4Layer &L = model->layers_[il];
-    auto b = [&](const char *name, bool required = true) {
-      return model->bind("blk." + std::to_string(il) + "." + name, required);
-    };
     L.recurrent = hp.recurrent[il];
     L.ple = il == hp.pleLayer;
-    L.hcAttnNorm = b("hc_attn_norm.weight");
-    L.hcAttnDownInject = b("hc_attn_down_inject.weight");
-    L.hcAttnUp = b("hc_attn_up.weight");
-    L.hcFfnNorm = b("hc_ffn_norm.weight");
-    L.hcFfnDownInject = b("hc_ffn_down_inject.weight");
-    L.hcFfnUp = b("hc_ffn_up.weight");
-    if (L.recurrent) {
-      L.qkvGate = b("attn_qkv_gate.weight");
-      L.conv1d = b("ssm_conv1d.weight");
-      L.ssmDt = b("ssm_dt.bias");
-      L.ssmA = b("ssm_a");
-      L.betaAlpha = b("ssm_beta_alpha.weight");
-      L.ssmNorm = b("ssm_norm.weight");
-      L.ssmOut = b("ssm_out.weight");
-    } else {
-      L.wq = b("attn_q.weight");
-      L.wk = b("attn_k.weight");
-      L.wv = b("attn_v.weight");
-      L.wo = b("attn_output.weight");
-      L.qNorm = b("attn_q_norm.weight");
-      L.kNorm = b("attn_k_norm.weight");
-      L.idxQ = b("indexer.q_proj.weight", false);
-      L.idxK = b("indexer.k_proj.weight", false);
-      L.idxQNorm = b("indexer.q_norm.weight", false);
-      L.idxKNorm = b("indexer.k_norm.weight", false);
-    }
-    if (L.ple) {
-      L.pleKey = b("ple_key.weight");
-      L.pleValue = b("ple_value.weight");
-      L.pleNormKey = b("ple_norm_key.weight");
-      L.pleNormQuery = b("ple_norm_query.weight");
-      L.pleNormConv = b("ple_norm_conv.weight");
-      L.pleConv1d = b("ple_conv1d.weight");
-    }
-    L.gateInp = b("ffn_gate_inp.weight");
-    L.gateExps = b("ffn_gate_exps.weight");
-    L.upExps = b("ffn_up_exps.weight");
-    L.downExps = b("ffn_down_exps.weight");
-    L.gateInpShexp = b("ffn_gate_inp_shexp.weight");
-    L.gateShexp = b("ffn_gate_shexp.weight");
-    L.upShexp = b("ffn_up_shexp.weight");
-    L.downShexp = b("ffn_down_shexp.weight");
-
-    if (L.recurrent) {
-      if (L.ssmA.type != kF32)
-        throw std::runtime_error("ssm_a must be F32");
-      const int64_t n = L.ssmA.ne[0];
-      std::vector<float> a(n);
-      HIPEP_HIP(hipMemcpy(a.data(), L.ssmA.data, n * 4, hipMemcpyDeviceToHost));
-      for (float &v : a)
-        v = std::log(-v);
-      void *mem = nullptr;
-      HIPEP_HIP(hipMalloc(&mem, n * 4));
-      HIPEP_HIP(hipMemcpy(mem, a.data(), n * 4, hipMemcpyHostToDevice));
-      model->converted_.push_back(mem);
-      L.ssmALog = L.ssmA;
-      L.ssmALog.data = mem;
-
-      // Value heads into hip_gated_delta_net's pairing (valueHeadSource),
-      // everywhere a value head's rows or columns are.
-      const int64_t Hk = hp.ssmGroups, Hv = hp.ssmDtRank, D = hp.ssmState;
-      const int64_t qkWidth = 2 * Hk * D, convChannels = qkWidth + Hv * D;
-      if (Hv % Hk != 0)
-        throw std::runtime_error("value heads must be a multiple of q/k heads");
-      const uint64_t qkvRow = rowBytesOf(L.qkvGate);
-      permuteRowHeads(L.qkvGate, qkvRow, qkWidth, Hv, D, Hk, Hv);      // v
-      permuteRowHeads(L.qkvGate, qkvRow, convChannels, Hv, D, Hk, Hv); // z
-      permuteRowHeads(L.conv1d, rowBytesOf(L.conv1d), qkWidth, Hv, D, Hk, Hv);
-      const uint64_t baRow = rowBytesOf(L.betaAlpha);
-      permuteRowHeads(L.betaAlpha, baRow, 0, Hv, 1, Hk, Hv);  // beta
-      permuteRowHeads(L.betaAlpha, baRow, Hv, Hv, 1, Hk, Hv); // alpha
-      permuteRowHeads(L.ssmDt, 4, 0, Hv, 1, Hk, Hv);
-      permuteRowHeads(L.ssmALog, 4, 0, Hv, 1, Hk, Hv);
-      permuteColumnHeads(L.ssmOut, Hv, D, Hk, Hv);
-    }
-
-    // The convolution kernels run in F32: a narrower file type is widened once.
-    for (Tensor *t : {&L.conv1d, &L.pleConv1d}) {
-      if (!*t || t->type == kF32)
-        continue;
-      if (t->type != kF16)
-        throw std::runtime_error("a convolution kernel must be F32 or F16");
-      const int64_t n = t->ne[0] * t->ne[1];
-      std::vector<uint16_t> half(n);
-      HIPEP_HIP(hipMemcpy(half.data(), t->data, n * 2, hipMemcpyDeviceToHost));
-      std::vector<float> wide(n);
-      for (int64_t i = 0; i < n; ++i)
-        wide[i] = halfToFloat(half[i]);
-      void *mem = nullptr;
-      HIPEP_HIP(hipMalloc(&mem, n * 4));
-      HIPEP_HIP(hipMemcpy(mem, wide.data(), n * 4, hipMemcpyHostToDevice));
-      model->converted_.push_back(mem);
-      t->data = mem;
-      t->type = kF32;
-      t->bytes = n * 4;
-    }
+    model->bindBlock(L, il);
   }
+  if (blocks > hp.nLayer &&
+      f.tensor("blk." + std::to_string(hp.nLayer) + ".nextn.eh_proj.weight"))
+    model->bindMtp(hp.nLayer);
   return model;
+}
+
+void Qwen4Model::bindBlock(Qwen4Layer &L, int64_t il) {
+  const Qwen4HParams &hp = hp_;
+  auto b = [&](const char *name, bool required = true) {
+    return bind("blk." + std::to_string(il) + "." + name, required);
+  };
+  L.hcAttnNorm = b("hc_attn_norm.weight");
+  L.hcAttnDownInject = b("hc_attn_down_inject.weight");
+  L.hcAttnUp = b("hc_attn_up.weight");
+  L.hcFfnNorm = b("hc_ffn_norm.weight");
+  L.hcFfnDownInject = b("hc_ffn_down_inject.weight");
+  L.hcFfnUp = b("hc_ffn_up.weight");
+  if (L.recurrent) {
+    L.qkvGate = b("attn_qkv_gate.weight");
+    L.conv1d = b("ssm_conv1d.weight");
+    L.ssmDt = b("ssm_dt.bias");
+    L.ssmA = b("ssm_a");
+    L.betaAlpha = b("ssm_beta_alpha.weight");
+    L.ssmNorm = b("ssm_norm.weight");
+    L.ssmOut = b("ssm_out.weight");
+  } else {
+    L.wq = b("attn_q.weight");
+    L.wk = b("attn_k.weight");
+    L.wv = b("attn_v.weight");
+    L.wo = b("attn_output.weight");
+    L.qNorm = b("attn_q_norm.weight");
+    L.kNorm = b("attn_k_norm.weight");
+    L.idxQ = b("indexer.q_proj.weight", false);
+    L.idxK = b("indexer.k_proj.weight", false);
+    L.idxQNorm = b("indexer.q_norm.weight", false);
+    L.idxKNorm = b("indexer.k_norm.weight", false);
+  }
+  if (L.ple) {
+    L.pleKey = b("ple_key.weight");
+    L.pleValue = b("ple_value.weight");
+    L.pleNormKey = b("ple_norm_key.weight");
+    L.pleNormQuery = b("ple_norm_query.weight");
+    L.pleNormConv = b("ple_norm_conv.weight");
+    L.pleConv1d = b("ple_conv1d.weight");
+  }
+  L.gateInp = b("ffn_gate_inp.weight");
+  L.gateExps = b("ffn_gate_exps.weight");
+  L.upExps = b("ffn_up_exps.weight");
+  L.downExps = b("ffn_down_exps.weight");
+  L.gateInpShexp = b("ffn_gate_inp_shexp.weight");
+  L.gateShexp = b("ffn_gate_shexp.weight");
+  L.upShexp = b("ffn_up_shexp.weight");
+  L.downShexp = b("ffn_down_shexp.weight");
+
+  if (L.recurrent) {
+    if (L.ssmA.type != kF32)
+      throw std::runtime_error("ssm_a must be F32");
+    const int64_t n = L.ssmA.ne[0];
+    std::vector<float> a(n);
+    HIPEP_HIP(hipMemcpy(a.data(), L.ssmA.data, n * 4, hipMemcpyDeviceToHost));
+    for (float &v : a)
+      v = std::log(-v);
+    void *mem = nullptr;
+    HIPEP_HIP(hipMalloc(&mem, n * 4));
+    HIPEP_HIP(hipMemcpy(mem, a.data(), n * 4, hipMemcpyHostToDevice));
+    converted_.push_back(mem);
+    L.ssmALog = L.ssmA;
+    L.ssmALog.data = mem;
+
+    // Value heads into hip_gated_delta_net's pairing (valueHeadSource),
+    // everywhere a value head's rows or columns are.
+    const int64_t Hk = hp.ssmGroups, Hv = hp.ssmDtRank, D = hp.ssmState;
+    const int64_t qkWidth = 2 * Hk * D, convChannels = qkWidth + Hv * D;
+    if (Hv % Hk != 0)
+      throw std::runtime_error("value heads must be a multiple of q/k heads");
+    const uint64_t qkvRow = rowBytesOf(L.qkvGate);
+    permuteRowHeads(L.qkvGate, qkvRow, qkWidth, Hv, D, Hk, Hv);      // v
+    permuteRowHeads(L.qkvGate, qkvRow, convChannels, Hv, D, Hk, Hv); // z
+    permuteRowHeads(L.conv1d, rowBytesOf(L.conv1d), qkWidth, Hv, D, Hk, Hv);
+    const uint64_t baRow = rowBytesOf(L.betaAlpha);
+    permuteRowHeads(L.betaAlpha, baRow, 0, Hv, 1, Hk, Hv);  // beta
+    permuteRowHeads(L.betaAlpha, baRow, Hv, Hv, 1, Hk, Hv); // alpha
+    permuteRowHeads(L.ssmDt, 4, 0, Hv, 1, Hk, Hv);
+    permuteRowHeads(L.ssmALog, 4, 0, Hv, 1, Hk, Hv);
+    permuteColumnHeads(L.ssmOut, Hv, D, Hk, Hv);
+  }
+
+  // The convolution kernels run in F32: a narrower file type is widened once.
+  for (Tensor *t : {&L.conv1d, &L.pleConv1d}) {
+    if (!*t || t->type == kF32)
+      continue;
+    if (t->type != kF16)
+      throw std::runtime_error("a convolution kernel must be F32 or F16");
+    const int64_t n = t->ne[0] * t->ne[1];
+    std::vector<uint16_t> half(n);
+    HIPEP_HIP(hipMemcpy(half.data(), t->data, n * 2, hipMemcpyDeviceToHost));
+    std::vector<float> wide(n);
+    for (int64_t i = 0; i < n; ++i)
+      wide[i] = halfToFloat(half[i]);
+    void *mem = nullptr;
+    HIPEP_HIP(hipMalloc(&mem, n * 4));
+    HIPEP_HIP(hipMemcpy(mem, wide.data(), n * 4, hipMemcpyHostToDevice));
+    converted_.push_back(mem);
+    t->data = mem;
+    t->type = kF32;
+    t->bytes = n * 4;
+  }
+}
+
+void Qwen4Model::bindMtp(int64_t il) {
+  Qwen4Mtp &m = mtp_;
+  auto b = [&](const char *name) {
+    return bind("blk." + std::to_string(il) + ".nextn." + name);
+  };
+  bindBlock(m.layer, il);
+  m.embdNorm = b("enorm.weight");
+  m.hiddenNorm = b("hnorm.weight");
+  m.headNorm = b("hc_head_norm.weight");
+  m.headDown = b("hc_head_down.weight");
+  m.headUp = b("hc_head_up.weight");
+
+  // eh_proj reads rows of [embedding | stream]. Each half of a weight row is
+  // whole blocks, so the halves are weights of their own: the embedding's
+  // product is then computed once a token, not once a stream.
+  const Tensor proj = b("eh_proj.weight");
+  const TypeTraits *traits = typeTraits(proj.type);
+  const int64_t E = hp_.nEmbd;
+  if (!traits || proj.ne[0] != 2 * E || proj.ne[1] != E ||
+      E % traits->blockElements != 0 || m.hiddenNorm.ne[0] != hp_.hc * E)
+    throw std::runtime_error(
+        "the MTP block's projection does not split at the embedding");
+  const uint64_t halfBytes =
+      static_cast<uint64_t>(E / traits->blockElements) * traits->blockBytes;
+  const int64_t rows = proj.ne[1];
+  std::vector<uint8_t> both(rows * 2 * halfBytes), half(rows * halfBytes);
+  HIPEP_HIP(
+      hipMemcpy(both.data(), proj.data, both.size(), hipMemcpyDeviceToHost));
+  for (int side = 0; side < 2; ++side) {
+    for (int64_t r = 0; r < rows; ++r)
+      std::memcpy(half.data() + r * halfBytes,
+                  both.data() + (2 * r + side) * halfBytes, halfBytes);
+    void *mem = nullptr;
+    HIPEP_HIP(hipMalloc(&mem, half.size()));
+    HIPEP_HIP(hipMemcpy(mem, half.data(), half.size(), hipMemcpyHostToDevice));
+    converted_.push_back(mem);
+    Tensor &t = side == 0 ? m.projEmbd : m.projHidden;
+    t = proj;
+    t.data = mem;
+    t.ne[0] = E;
+    t.bytes = half.size();
+  }
 }
 
 } // namespace hipep::gguf

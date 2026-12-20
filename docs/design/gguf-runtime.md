@@ -31,10 +31,20 @@ library and the HIP runtime on the path.
 
 ```bash
 hipep-gguf info     -m model-00001-of-00002.gguf
-hipep-gguf generate -m model.gguf --tokens 760,6722,314 [-n 32] [-c 4096]
+hipep-gguf generate -m model.gguf --tokens 760,6722,314 [-n 32] [-c 4096] [--draft 7]
 hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-b N] [--prompt ids.txt]
+                    [--draft 7 [--check]]
 hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]
 ```
+
+`--draft N` decodes with the model's multi-token prediction block, up to N
+drafted tokens a round, at most 7 (see
+[Drafted generation](#drafted-generation)); `--draft-p P` sets the confidence
+a draft is run at and `--draft-exact` picks drafts with the output head
+itself. `bench --check` also decodes the same tokens without drafts: the
+drafted sequence must be that one, and the distribution after it the same.
+It reports where they part if they do, and by how much the undrafted pick
+led there.
 
 A split model is opened by its first shard; the others are found by name.
 `kld` reads the log-probabilities `llama-perplexity --kl-divergence-base`
@@ -74,6 +84,7 @@ a few percent more in total, and is the one to decide by.
 | `Dense` | products of many tokens by a dense weight and the hyper-connection mixer built on them (`Dense.h`) |
 | `WmmaProduct.h` | the device code `Moe` and `Dense` share: a block of rows staged through shared memory against weight rows dequantized in registers |
 | `Qsa` | sparse attention: pooled keys, scores, selection and the attention kernel (`Qsa.h`) |
+| `Qwen4Draft.cpp`, `Draft` | drafted generation: the MTP block's passes, the speculative pass and its commit, and their kernels (`Draft.h`) |
 
 ## The forward pass
 
@@ -220,6 +231,117 @@ The union of a pair's selections is about a quarter larger than one
 selection on text. More tokens a workgroup would share more loads but
 multiply every token by a larger union; a pair is where the two balance.
 
+## Drafted generation
+
+A pass reads every dense weight once however many tokens it runs, so a pass
+over eight tokens costs less than twice a pass over one.
+`EngineOptions::draft` (`--draft`) uses that: `Qwen4Engine::generate()` runs
+the next token together with the tokens drafted after it and keeps the drafts
+the model's own picks confirm. The sequence it produces is the greedy one,
+token for token what decoding without drafts produces: no draft enters it
+unless the trunk picked the same token, and a round's pass computes each
+token as its one-token step would (see
+[A round's pass is a pass of steps](#a-rounds-pass-is-a-pass-of-steps)).
+
+The drafts are the model's multi-token prediction (MTP) block's: the block
+after the last layer (`blk.<n_layer>.*`), one more full-attention layer with
+caches of its own. Its `nextn.*` tensors are an input projection (`eh_proj`,
+over the token's normed embedding and each normed stream) and an output mixer
+(`hc_head_*`) before the model's output head. Its row for the token at
+position p reads the trunk's streams after p - 1 and predicts the token at
+p + 1. To draft further the block is run again on its own pick, its own
+streams standing in for the trunk's.
+
+A round:
+
+1. **Draft.** The tokens the sequence gained in the round before enter the
+   MTP block's caches with the streams that round's pass left (`decode()`
+   does the same for each micro-batch of a prompt). Only the block's keys and
+   values are needed of them, so these rows stop after the projections; the
+   last row alone runs the whole block. Then a pick and a one-row pass of the
+   block, a draft at a time.
+2. **Speculate.** One pass of the trunk over the next token and the drafts.
+   It commits nothing: attention's caches are written at the rows'
+   positions, which a later pass overwrites before anything reads them, and
+   the recurrent state - the convolution windows of the delta rule and of
+   PLE, and the rule's states - is left as it was, with the pass's inputs to
+   it kept aside. The head's picks are made on the device; no logits are
+   read back.
+3. **Commit.** The drafts that equal the picks of the rows before them are
+   kept, with the model's own token after the last of them. The windows
+   advance by the rows kept; the rule's states are the ones the pass left
+   when every row is kept (the two sets swap), and the rule is run again over
+   the kept rows otherwise.
+
+Two things keep a draft cheap beside the pass it saves:
+
+- **A screened head.** The output head is the largest weight a step reads,
+  and a draft needs only its best token. At load a sketch of a Q8_0 head is
+  made: each weight's sign, and each token's mean weight magnitude. A draft's
+  row becomes a word of signs and two bit planes of magnitudes per 32 values,
+  so a token's score is a few population counts a word; the best of every 16
+  consecutive tokens are then scored exactly against their own rows of the
+  head, and the pick and its probability are those of that subset. The
+  sketch misses the head's own pick mostly where the block is unsure, which
+  are the drafts the gate below drops. A narrower sketch (fewer of a token's
+  words) loses more drafts than it saves time.
+- **A confidence gate.** A pass over a token that is then rejected is work
+  thrown away, and it costs the rows after it as well. A round's drafts end
+  where the product of their probabilities falls below
+  `EngineOptions::draftMinProb`: the chance that the model keeps a draft and
+  every one before it.
+
+Up to eight rows a pass stays on the kernels of few tokens (MMVQ products,
+per-route experts); past that it takes the paths of many tokens, whose fixed
+cost is for micro-batches to repay. A round therefore drafts at most seven
+tokens (`kMaxDraft`).
+
+What drafting gains follows the text: the tokens a round keeps are as many
+as the MTP block gets right in a row, about two a round on text it finds
+hard and more than six on text it finds easy. It costs a prompt the MTP
+block's key and value rows, a few percent of prefill at most. A round that
+drafts nothing costs a little more than a one-token step: the MTP block's
+row, and kernel launches that the step replays as a graph.
+
+### A round's pass is a pass of steps
+
+A draft stands when it equals the pick of the row before it. The drafted
+sequence is the greedy one only if that row picks what the one-token step
+picks for the same token, and rounding is enough to change a pick here: two
+kernels for one product differ in the last bits, forty layers of
+hyper-connection streams carry that to the logits, and a row's distribution
+moves by up to a few hundredths (KL divergence), well within the lead of
+many picks. A sequence that parts once continues as different text, and the
+speeds of two runs are then measured on different work.
+
+A pass of at most `kStepRows` (8) tokens therefore computes each of them bit
+for bit as its step would, not merely closely:
+
+- **Products.** The K-quant products of up to eight rows (MMVQ), the fused
+  mixer products (`kHcFusedRows`) and the recurrent delta rule take each row
+  by itself, in the order a single row is taken.
+- **Block sums.** A Q8_1 activation of one row holds each block's sum as an
+  integer, one of several rows as the binary16 `d * sum(q)`, and the Q4_K and
+  Q5_K products read it for their minimum term. A few tokens' routed gate
+  and up products take activations with integer sums
+  (`hip_quantize_q8_1_integer_sums`,
+  `hip_kquant_mul_mat_id_swiglu_q8_1_integer_sums`). The down projection's
+  activations are a token's routes, several on either path, so their sums
+  are binary16 on both.
+- **Attention.** Both kernels accumulate in half precision over key tiles
+  that go by the tokens they are given together: the dense kernel's tile
+  shape and its count of parallel blocks by the query count and the window,
+  the sparse kernel's steps by the union of a workgroup's selections. The
+  dense kernel is called a token at a time over the window a step reads; the
+  sparse kernel gives each token a workgroup of its own (`alone`), in one
+  launch. Each token takes the kernel its step would: a pass that crosses
+  the budget's pools has tokens of both. The positions of a pass's first
+  rows are staged for this, not only the first.
+
+The MTP block's own rows are not held to this: they only propose.
+`bench --draft N --check` is the test of the whole: it fails to match as
+soon as one token of a pass is not its step's.
+
 ## Limits
 - One sequence at a time; token ids in and logits out (no tokenizer yet).
 - The QSA kernels need gfx11 (wave32 WMMA) and Qwen4's shapes (D 256, 8
@@ -231,4 +353,9 @@ multiply every token by a larger union; a pair is where the two balance.
   multiples of 256. The dense products need gfx11, weights of Q8_0, F32 or
   BF16 and rows of a multiple of 256 values; the mixer's, four streams.
 - Most activation buffers hold a whole micro-batch, whichever path it takes.
-- The multi-token prediction block is loaded by nothing yet.
+- Drafted generation is greedy only, launches its kernels each step (no HIP
+  graph), and screens the head only when it is Q8_0; other heads are read
+  whole for each draft. Its sequence is the undrafted one bit for bit when
+  only the routed experts are Q4_K or Q5_K: dense weights of those types
+  (attention, the delta rule, the shared expert) would read binary16 block
+  sums in a pass and integer ones in a step, and a close pick could differ.

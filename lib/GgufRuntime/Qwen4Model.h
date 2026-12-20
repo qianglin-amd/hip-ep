@@ -111,6 +111,22 @@ struct Qwen4Layer {
   Tensor gateInpShexp, gateShexp, upShexp, downShexp;
 };
 
+// The multi-token prediction (MTP) block, blk.<nLayer>: a full-attention
+// layer with caches of its own. Its row for the token at position p reads that
+// token's embedding and the trunk's streams after position p - 1 (the rows the
+// trunk's output mixer reads), and predicts the token at p + 1; its own
+// streams stand in for the trunk's when it drafts further.
+struct Qwen4Mtp {
+  Qwen4Layer layer;
+  Tensor embdNorm;   // [E]
+  Tensor hiddenNorm; // [hc, E]
+  // nextn.eh_proj [E, 2 * E], cut where its input is: the embedding's
+  // columns, then a stream's.
+  Tensor projEmbd, projHidden;
+  Tensor headNorm, headDown, headUp; // its output mixer
+  explicit operator bool() const { return static_cast<bool>(projEmbd); }
+};
+
 class Qwen4Model {
 public:
   // Reads the GGUF file (every shard of a split model) and uploads its weights.
@@ -120,6 +136,8 @@ public:
 
   const Qwen4HParams &hparams() const { return hp_; }
   const std::vector<Qwen4Layer> &layers() const { return layers_; }
+  // Empty when the file holds no MTP block.
+  const Qwen4Mtp &mtp() const { return mtp_; }
   const GgufFile &file() const { return *file_; }
 
   Tensor tokEmbd, output, headNorm, headDown, headUp, pleTable;
@@ -127,10 +145,13 @@ public:
 private:
   Qwen4Model() = default;
   Tensor bind(const std::string &name, bool required = true);
+  void bindBlock(Qwen4Layer &L, int64_t il);
+  void bindMtp(int64_t il);
 
   std::unique_ptr<GgufFile> file_;
   Qwen4HParams hp_;
   std::vector<Qwen4Layer> layers_;
+  Qwen4Mtp mtp_;
   std::vector<void *> shardMemory_;
   std::vector<void *> converted_; // weights converted at load
 };

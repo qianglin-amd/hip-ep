@@ -65,12 +65,15 @@ hipError_t poolValues(hipStream_t s, const void *vCache, void *vPool,
 // token-major [cells, G, D], values pool-major (vPool, when
 // poolMajorValues()) or token-major (vCache) - into out [T, H, D]. A
 // workgroup takes a few consecutive tokens' query heads of one KV head and
-// walks the union of their selected pools, masking per token.
+// walks the union of their selected pools, masking per token. The union
+// sets the steps a token's keys fall in, and with them its rounding:
+// `alone` gives each token a workgroup of its own, whose output is then the
+// one a call of that token only has.
 hipError_t attend(hipStream_t s, const float *q, const void *kCache,
                   const void *vCache, const void *vPool, const uint32_t *sel,
                   int64_t words, const int64_t *pos, int64_t T, int64_t H,
                   int64_t G, int64_t D, int64_t kpool, int64_t budget,
-                  float scale, float *out);
+                  float scale, float *out, bool alone = false);
 
 } // namespace hipep::gguf::qsa
 

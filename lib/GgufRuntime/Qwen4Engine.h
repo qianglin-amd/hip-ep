@@ -7,6 +7,12 @@
 // gated delta rule's convolution windows and states, PLE's convolution window
 // and the tokens its n-gram hashes read) and the forward pass over a batch of
 // new tokens, in micro-batches of at most maxBatch tokens.
+//
+// With EngineOptions::draft the model's multi-token prediction (MTP) block
+// follows the sequence too, and generate() decodes a round at a time: the
+// block drafts the tokens after the next one, one pass runs them all, and the
+// sequence keeps the ones the model itself would have produced
+// (Qwen4Draft.cpp).
 
 #ifndef HIPEP_GGUF_QWEN4ENGINE_H
 #define HIPEP_GGUF_QWEN4ENGINE_H
@@ -28,6 +34,25 @@ namespace hipep::gguf {
 struct EngineOptions {
   int64_t context = 4096; // tokens the caches hold
   int64_t maxBatch = 512; // tokens a micro-batch runs at once
+  // Tokens a round of generate() drafts at most (up to kMaxDraft, and fewer
+  // than maxBatch); 0: the MTP block is not run and generate() is not there.
+  int64_t draft = 0;
+  // A round's drafts end where the MTP block's probabilities of them, one
+  // times the next, fall below this: the chance that the model keeps a draft
+  // and every one before it. A pass over a token it rejects is work thrown
+  // away.
+  float draftMinProb = 0.4f;
+  // Drafts are picked among the tokens a sketch of the output head ranks
+  // best (draft::screen; a Q8_0 head). false: by the head itself, a read of
+  // it a draft.
+  bool draftScreen = true;
+};
+
+// What generate()'s rounds came to.
+struct DraftStats {
+  int64_t rounds = 0;   // passes
+  int64_t drafted = 0;  // tokens drafted into them
+  int64_t accepted = 0; // drafted tokens the model agreed with
 };
 
 class Qwen4Engine {
@@ -45,6 +70,19 @@ public:
   // nVocab floats a token.
   void decode(const int32_t *tokens, int64_t n, int64_t logitsFrom,
               std::vector<float> &logits);
+
+  // A round of greedy generation with drafts (EngineOptions::draft). `token`
+  // follows the sequence: the caller's pick from the last logits, or the last
+  // token the round before returned. It is run together with the tokens the
+  // MTP block drafts after it, and `out` is how the model itself goes on: the
+  // drafts it agrees with, then its own next token, which the sequence does
+  // not hold yet (one to draft + 1 tokens).
+  void generate(int32_t token, std::vector<int32_t> &out);
+  const DraftStats &draftStats() const { return draftStats_; }
+  // The most tokens a round drafts: a pass over them and the token before
+  // them is one whose every token is computed as its one-token step would
+  // compute it, so a round's picks are the picks of greedy decoding.
+  static constexpr int64_t kMaxDraft = 7;
 
   int64_t position() const { return position_; }
   int64_t context() const { return capacity_; }
@@ -72,19 +110,27 @@ private:
   struct ProfileMark {
     const char *name;
     hipEvent_t start, end;
-    double hostMs; // profileSync_: timed on the host, no events
+    double hostMs;      // profileSync_: timed on the host, no events
+    const char *prefix; // profilePrefix_ when the stage ended
   };
   hipEvent_t profileEvent();
+  // Set while the MTP block runs, so the profile lists its stages apart from
+  // the trunk's of the same names.
+  const char *profilePrefix_ = nullptr;
 
   void forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
                float *logitsHost);
+  // Appends T tokens to the history and stages what a pass over them reads
+  // from the host.
+  void stage(const int32_t *tokens, int64_t T);
   // The device work of a micro-batch whose inputs are staged: layers, then
   // the logits of rows logitsFrom.. when logitsFrom < T. With `oneToken` it is
   // the one-token step a graph captures: nothing in it depends on the
   // position but device memory. The logits are copied to logitsHost when it
   // is not null, and are left in logits_ (a step of up to logitRows_ rows)
-  // otherwise.
-  void run(int64_t T, int64_t logitsFrom, bool oneToken, float *logitsHost);
+  // otherwise; `top` (device memory), when not null, gets each row's largest.
+  void run(int64_t T, int64_t logitsFrom, bool oneToken, float *logitsHost,
+           int32_t *top = nullptr);
   // Whether a mixer of T tokens takes Dense.h's products, its normed streams
   // binary16 (xn16_).
   bool halfMixer(const Tensor &downInject, const Tensor &up, int64_t T) const;
@@ -128,9 +174,41 @@ private:
   void ple(const Qwen4Layer &L, int64_t T);
   const void *quantizeCur(int64_t T);
   void gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T);
-  void attention(const Qwen4Layer &L, int64_t slot, int64_t T, bool oneToken);
+  // `keysOnly`: the tokens' rows enter the layer's caches and nothing is
+  // attended.
+  void attention(const Qwen4Layer &L, int64_t slot, int64_t T, bool oneToken,
+                 bool keysOnly = false);
   void moe(const Qwen4Layer &L, int64_t T);
   void pleRows(const int32_t *tokens, int64_t T, std::vector<int32_t> &rows);
+  // The custom kernels' format of a packed weight.
+  static int formatOf(const Tensor &t);
+
+  // Drafted generation (Qwen4Draft.cpp).
+  void setUpDrafts();
+  // A pass over T tokens that commits nothing: the sequence's position, its
+  // convolution windows and its delta rule states stay, and what commit()
+  // needs to advance them is kept. Each row's largest logit goes to
+  // stageTop_.
+  void speculate(const int32_t *tokens, int64_t T);
+  // The sequence advanced by the first `rows` tokens of the last speculate().
+  void commit(int64_t rows);
+  // The MTP block's rows for R tokens (device memory) at positions pos..:
+  // row 0 reads the streams at `first`, row r > 0 row r - 1 of `rest`. The
+  // rows enter the block's caches, which is all a later row reads of them;
+  // with `predict` the last row runs the whole block, whose streams for it
+  // are left in res_. `posDev` holds pos, and for a last row that is not the
+  // first, its position after that. `carryFrom`, when not null, is the row of
+  // streams carry_ holds from here on, copied before res_ is overwritten.
+  void mtpRows(const int32_t *tokens, const float *first, const float *rest,
+               const float *carryFrom, int64_t R, int64_t pos, int64_t *posDev,
+               bool predict);
+  // The MTP block's pick for the token after the row whose streams res_
+  // holds, into draft `step` (device and host).
+  void mtpPick(int64_t step);
+  // MTP rows for R tokens at positions pos.. (mtpRows), then drafts_: the
+  // tokens the block predicts after the last of them.
+  void draftAfter(const int32_t *tokens, int64_t R, const float *first,
+                  const float *rest, const float *carryFrom, int64_t pos);
 
   const Qwen4Model &model_;
   const Qwen4HParams &hp_;
@@ -166,12 +244,21 @@ private:
   int64_t *stagePos_ = nullptr;
   int32_t *stageTokens_ = nullptr;
   int32_t *stagePle_ = nullptr;
-  int64_t *pos_ = nullptr; // device
+  int64_t *pos_ = nullptr; // device: the pass's first rows' positions
 
-  std::vector<void *> allocations_;
-  template <typename T> T *alloc(size_t count);
+  // Device memory, and pinned host memory, the dtor frees.
+  std::vector<void *> allocations_, pinned_;
+  void *allocBytes(size_t bytes, bool pinned);
+  template <typename T> T *alloc(size_t count) {
+    return static_cast<T *>(allocBytes((count ? count : 1) * sizeof(T), false));
+  }
+  template <typename T> T *allocPinned(size_t count) {
+    return static_cast<T *>(allocBytes((count ? count : 1) * sizeof(T), true));
+  }
 
-  // Per-layer state, by slot among the layers of a kind.
+  // Per-layer state, by slot among the layers of a kind. The convolution
+  // windows are one allocation, layer after layer (convSlab_).
+  float *convSlab_ = nullptr;
   std::vector<float *> convState_, ssmState_;
   std::vector<void *> kCache_, vCache_;
   std::vector<int64_t> slot_;
@@ -251,6 +338,40 @@ private:
         *pleQuery_ = nullptr, *pleGated_ = nullptr, *pleConv_ = nullptr;
   float *logits_ = nullptr; // [logitRows_, nVocab]
   int64_t logitRows_ = 1;
+
+  // Drafted generation.
+  int64_t draft_ = 0;       // drafts a round; 0: none of the below
+  int64_t specRows_ = 0;    // rows a speculative pass holds: draft_ + 1
+  bool spec_ = false;       // the pass being run is speculative
+  int64_t specPending_ = 0; // rows of the last speculative pass, until commit
+  int64_t mtpSlot_ = -1;    // the MTP block's slot among attention's caches
+  // Per delta rule layer, specRows_ rows each: the convolution's inputs and
+  // the rule's (the convolved rows and the gates).
+  float *specConvIn_ = nullptr, *specConv_ = nullptr, *specDecay_ = nullptr,
+        *specBeta_ = nullptr;
+  // The state a speculative pass's rule leaves, per delta rule layer: the
+  // sequence's once every row of the pass is kept (commit() swaps the two).
+  std::vector<float *> ssmAlt_;
+  float *specPleIn_ = nullptr; // PLE's convolution inputs, specRows_ rows
+  // The trunk's streams after the sequence's last token, [hc, E]: what the
+  // MTP block's row for the next token reads.
+  float *carry_ = nullptr;
+  int32_t *specTop_ = nullptr, *stageTop_ = nullptr; // device, host
+  int32_t *draftTok_ = nullptr, *stageDraftTok_ = nullptr;
+  float *draftProb_ = nullptr, *stageDraftProb_ = nullptr;
+  // The positions of a round's MTP passes: the rows' first, their last
+  // row's, then a draft's each.
+  int64_t *mtpPos_ = nullptr, *stageMtpPos_ = nullptr;
+  // The output head's sketch (null: drafts are picked by the head itself),
+  // a draft's row as bits against it, and the tokens it ranks best.
+  uint32_t *headBits_ = nullptr, *signPlanes_ = nullptr;
+  float *headScale_ = nullptr;
+  int32_t *candidates_ = nullptr;
+  // The drafts after draftToken_ at position draftPos_ (-1: none pending).
+  std::vector<int32_t> drafts_;
+  int32_t draftToken_ = -1;
+  int64_t draftPos_ = -1;
+  DraftStats draftStats_;
 };
 
 } // namespace hipep::gguf

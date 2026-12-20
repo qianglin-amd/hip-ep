@@ -7,11 +7,17 @@
 //
 //   hipep-gguf info     -m model.gguf
 //   hipep-gguf kld      -m model.gguf --base base.kld [--chunks N]
-//   hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [--prompt
-//   ids.txt] hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32]
+//   hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3]
+//                       [--prompt ids.txt] [--draft 7]
+//   hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [--draft 7]
 //
 // `bench` prefills made-up token ids, or the first -p ids of --prompt (a text
 // file of decimal ids, as `llama-tokenize --ids` prints).
+// --draft N decodes in rounds of up to N tokens drafted by the model's MTP
+// block (--draft-p: the least chance of being kept a draft is run at;
+// --draft-exact: drafts picked by the output head itself, not its sketch).
+// `bench --check` also decodes without drafts and reports where the two
+// sequences part and how far apart the states they leave are.
 // `kld` reads the log-probabilities llama-perplexity wrote with
 // --kl-divergence-base and compares this runtime's against them, as
 // llama-perplexity --kl-divergence does.
@@ -50,6 +56,10 @@ struct Args {
     auto it = options.find(key);
     return it == options.end() ? fallback : std::stoll(it->second);
   }
+  float getFloat(const std::string &key, float fallback) const {
+    auto it = options.find(key);
+    return it == options.end() ? fallback : std::stof(it->second);
+  }
 };
 
 Args parse(int argc, char **argv) {
@@ -78,8 +88,14 @@ void usage() {
       "  hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b "
       "512]\n"
       "  hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-c 4096]\n"
-      "                      [--prompt ids.txt]\n"
-      "  hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [-c 4096]\n");
+      "                      [--prompt ids.txt] [--draft 7 [--check]]\n"
+      "  hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [-c 4096]\n"
+      "                      [--draft 7]\n"
+      "drafted decoding (the model's MTP block):\n"
+      "  --draft N        tokens drafted a round at most\n"
+      "  --draft-p P      least chance of being kept a draft is run at\n"
+      "  --draft-exact    drafts picked by the output head, not its sketch\n"
+      "  --check          bench: compare with decoding without drafts\n");
 }
 
 double seconds(std::chrono::steady_clock::time_point since) {
@@ -91,11 +107,41 @@ int32_t argmax(const float *x, int64_t n) {
   return static_cast<int32_t>(std::max_element(x, x + n) - x);
 }
 
+// KL(softmax(p) || softmax(q)).
+double divergence(const float *p, const float *q, int64_t n) {
+  const double topP = *std::max_element(p, p + n);
+  const double topQ = *std::max_element(q, q + n);
+  double sumP = 0, sumQ = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    sumP += std::exp(p[i] - topP);
+    sumQ += std::exp(q[i] - topQ);
+  }
+  const double logP = topP + std::log(sumP), logQ = topQ + std::log(sumQ);
+  double kl = 0;
+  for (int64_t i = 0; i < n; ++i)
+    kl += std::exp(p[i] - logP) * ((p[i] - logP) - (q[i] - logQ));
+  return kl;
+}
+
 EngineOptions engineOptions(const Args &a, int64_t minContext) {
   EngineOptions o;
-  o.context = std::max(a.getInt("c", 4096), minContext);
+  o.draft = std::min(a.getInt("draft", 0), Qwen4Engine::kMaxDraft);
+  o.draftMinProb = a.getFloat("draft-p", o.draftMinProb);
+  o.draftScreen = !a.options.count("draft-exact");
+  // A round's pass runs up to draft tokens past the ones it keeps.
+  o.context = std::max(a.getInt("c", 4096), minContext + 2 * (o.draft + 1));
   o.maxBatch = a.getInt("b", 512);
   return o;
+}
+
+void printDraftStats(const DraftStats &s, int64_t tokens) {
+  std::fprintf(stderr,
+               "drafts: %lld rounds, %.2f tokens a round, %lld of %lld drafted "
+               "tokens kept (%.0f %%)\n",
+               (long long)s.rounds,
+               s.rounds ? static_cast<double>(tokens) / s.rounds : 0.0,
+               (long long)s.accepted, (long long)s.drafted,
+               s.drafted ? 100.0 * s.accepted / s.drafted : 0.0);
 }
 
 int runInfo(const Qwen4Model &model) {
@@ -113,7 +159,8 @@ int runInfo(const Qwen4Model &model) {
       "delta rule     %lld q/k heads, %lld v heads, head %lld, conv %lld\n"
       "QSA            %lld indexer heads of %lld, top %lld, pool %lld\n"
       "PLE            layer %lld, %lld-grams, %lld heads of %lld, %lld rows\n"
-      "vocabulary     %lld\n",
+      "vocabulary     %lld\n"
+      "MTP block      %s\n",
       (long long)hp.nLayer, (long long)attention,
       (long long)(hp.nLayer - attention), (long long)hp.nEmbd, (long long)hp.hc,
       (long long)hp.hcLowRank, (long long)hp.nHead, (long long)hp.nHeadKv,
@@ -124,7 +171,8 @@ int runInfo(const Qwen4Model &model) {
       (long long)hp.indexerDim, (long long)hp.indexerTopK,
       (long long)hp.indexerKpool, (long long)hp.pleLayer,
       (long long)hp.pleNgram, (long long)hp.pleHeads, (long long)hp.pleHeadDim,
-      (long long)hp.pleRows, (long long)hp.nVocab);
+      (long long)hp.pleRows, (long long)hp.nVocab,
+      model.mtp() ? "present (drafts for --draft)" : "none");
   return 0;
 }
 
@@ -312,15 +360,47 @@ int runBench(const Qwen4Model &model, const Args &a) {
     std::fprintf(stderr, "\nprefill of %lld tokens:\n", (long long)p);
     engine.printProfile();
     tok = argmax(logits.data(), model.hparams().nVocab);
+    std::vector<int32_t> round;
+    for (int64_t i = 0; i < n;) {
+      if (o.draft > 0) {
+        engine.generate(tok, round);
+      } else {
+        engine.decode(&tok, 1, 0, logits);
+        round.assign(1, argmax(logits.data(), model.hparams().nVocab));
+      }
+      tok = round.back();
+      i += static_cast<int64_t>(round.size());
+    }
+    std::fprintf(stderr, "\n%lld tokens decoded:\n", (long long)n);
+    engine.printProfile();
+    if (o.draft > 0)
+      printDraftStats(engine.draftStats(), n);
+    return 0;
+  }
+  // With drafts: the sequence a token at a time first, which the drafted one
+  // must equal, and each token's runner-up, to tell a close call from a
+  // wrong pick should they part.
+  std::vector<int32_t> plain, second;
+  std::vector<float> lead;
+  const bool check = o.draft > 0 && a.options.count("check");
+  if (check) {
+    engine.reset();
+    engine.decode(prompt.data(), p, p - 1, logits);
+    tok = argmax(logits.data(), model.hparams().nVocab);
     for (int64_t i = 0; i < n; ++i) {
       engine.decode(&tok, 1, 0, logits);
       tok = argmax(logits.data(), model.hparams().nVocab);
+      plain.push_back(tok);
+      const float top = logits[tok];
+      logits[tok] = -INFINITY;
+      second.push_back(argmax(logits.data(), model.hparams().nVocab));
+      lead.push_back(top - logits[second.back()]);
     }
-    std::fprintf(stderr, "\n%lld decode steps:\n", (long long)n);
-    engine.printProfile();
-    return 0;
   }
   std::vector<double> pp, tg;
+  std::vector<int32_t> drafted, round;
+  DraftStats before = engine.draftStats();
+  int64_t draftedTokens = 0;
   for (int64_t r = 0; r < reps; ++r) {
     engine.reset();
     auto start = std::chrono::steady_clock::now();
@@ -328,6 +408,17 @@ int runBench(const Qwen4Model &model, const Args &a) {
     pp.push_back(p / seconds(start));
     tok = argmax(logits.data(), model.hparams().nVocab);
     start = std::chrono::steady_clock::now();
+    if (o.draft > 0) {
+      drafted.clear();
+      while (static_cast<int64_t>(drafted.size()) < n) {
+        engine.generate(tok, round);
+        drafted.insert(drafted.end(), round.begin(), round.end());
+        tok = round.back();
+      }
+      tg.push_back(drafted.size() / seconds(start));
+      draftedTokens += static_cast<int64_t>(drafted.size());
+      continue;
+    }
     for (int64_t i = 0; i < n; ++i) {
       engine.decode(&tok, 1, 0, logits);
       tok = argmax(logits.data(), model.hparams().nVocab);
@@ -349,6 +440,43 @@ int runBench(const Qwen4Model &model, const Args &a) {
               (long long)p, (long long)n, (long long)reps);
   report("pp", pp);
   report("tg", tg);
+  if (o.draft > 0) {
+    DraftStats s = engine.draftStats();
+    s.rounds -= before.rounds;
+    s.drafted -= before.drafted;
+    s.accepted -= before.accepted;
+    printDraftStats(s, draftedTokens);
+  }
+  if (check) {
+    int64_t same = 0;
+    while (same < n && drafted[same] == plain[same])
+      ++same;
+    std::printf("the first %lld of %lld tokens are those decoded without "
+                "drafts\n",
+                (long long)same, (long long)n);
+    if (same < n)
+      std::printf("token %lld is %d, and without drafts %d, ahead of %d by "
+                  "%.4f\n",
+                  (long long)same, drafted[same], plain[same], second[same],
+                  lead[same]);
+    // The state the rounds left, against the one the same tokens leave a
+    // token at a time: the distributions of the token after them.
+    const int64_t V = model.hparams().nVocab;
+    std::vector<float> after(V);
+    engine.decode(&drafted.back(), 1, 0, after);
+    engine.reset();
+    engine.decode(prompt.data(), p, p - 1, logits);
+    tok = argmax(logits.data(), V);
+    engine.decode(&tok, 1, 0, logits);
+    for (int32_t t : drafted)
+      engine.decode(&t, 1, 0, logits);
+    std::printf("after them the next token's distribution is %.6f (KLD) from "
+                "the one a token at a time leaves, the pick %s\n",
+                divergence(logits.data(), after.data(), V),
+                argmax(logits.data(), V) == argmax(after.data(), V)
+                    ? "the same"
+                    : "another");
+  }
   return 0;
 }
 
@@ -361,7 +489,8 @@ int runGenerate(const Qwen4Model &model, const Args &a) {
   if (prompt.empty())
     throw std::runtime_error("generate needs --tokens id,id,...");
   const int64_t n = a.getInt("n", 32);
-  Qwen4Engine engine(model, engineOptions(a, prompt.size() + n + 1));
+  const EngineOptions o = engineOptions(a, prompt.size() + n + 1);
+  Qwen4Engine engine(model, o);
   std::vector<float> logits;
   auto start = std::chrono::steady_clock::now();
   engine.decode(prompt.data(), prompt.size(), prompt.size() - 1, logits);
@@ -369,12 +498,23 @@ int runGenerate(const Qwen4Model &model, const Args &a) {
   int32_t tok = argmax(logits.data(), model.hparams().nVocab);
   std::vector<int32_t> out{tok};
   start = std::chrono::steady_clock::now();
-  for (int64_t i = 1; i < n; ++i) {
-    engine.decode(&tok, 1, 0, logits);
-    tok = argmax(logits.data(), model.hparams().nVocab);
-    out.push_back(tok);
-    if (tok == model.hparams().eos)
-      break;
+  std::vector<int32_t> round;
+  bool ended = tok == model.hparams().eos;
+  while (!ended && static_cast<int64_t>(out.size()) < n) {
+    if (o.draft > 0) {
+      engine.generate(tok, round);
+    } else {
+      engine.decode(&tok, 1, 0, logits);
+      round.assign(1, argmax(logits.data(), model.hparams().nVocab));
+    }
+    // A round may run past the end of the text: what follows it is dropped.
+    for (int32_t t : round) {
+      out.push_back(t);
+      ended = t == model.hparams().eos;
+      if (ended || static_cast<int64_t>(out.size()) == n)
+        break;
+    }
+    tok = round.back();
   }
   const double decode = seconds(start);
   for (size_t i = 0; i < out.size(); ++i)
@@ -385,6 +525,8 @@ int runGenerate(const Qwen4Model &model, const Args &a) {
       "prefill %zu tokens in %.3f s, %zu tokens decoded at %.2f tokens/s\n",
       prompt.size(), prefill, out.size() - 1,
       out.size() > 1 ? (out.size() - 1) / decode : 0.0);
+  if (o.draft > 0)
+    printDraftStats(engine.draftStats(), static_cast<int64_t>(out.size()) - 1);
   return 0;
 }
 

@@ -37,7 +37,10 @@ public:
               int64_t M);
 
   // Q8_1 blocks of act [M, K] into q8 (M * K / 32 * 36 bytes).
-  void quantize(const float *act, void *q8, int64_t M, int64_t K);
+  // `integerSums`: for a product that reads every row's block sums as
+  // integers (hip_quantize_q8_1_integer_sums).
+  void quantize(const float *act, void *q8, int64_t M, int64_t K,
+                bool integerSums = false);
 
   // A device int the custom kernels set when an index is out of range.
   int *errorFlag() const { return errorFlag_; }
