@@ -79,8 +79,11 @@ private:
   // the one-token step a graph captures: nothing in it depends on the
   // position but device memory.
   void run(int64_t T, int64_t logitsFrom, bool oneToken);
+  // A hyper-connection mixer; `normed`: xn_ already holds res's grouped norm
+  // (a fused post-mix wrote it).
   void hcMix(const float *res, const Tensor &norm, const Tensor &downInject,
-             const Tensor &up, float *out, float *injw, int64_t T);
+             const Tensor &up, float *out, float *injw, int64_t T,
+             bool normed = false);
   void ple(const Qwen4Layer &L, int64_t T);
   const void *quantizeCur(int64_t T);
   void gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T);

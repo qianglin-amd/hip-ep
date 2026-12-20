@@ -245,6 +245,41 @@ __global__ void hcPostMixKernel(float *res, const float *block,
   res[i] += block[t * E + e] * injw[ts];
 }
 
+// Block (t, s): one stream's row, kept in registers between the add and the
+// norm (E <= kBlock * kPostNormPerThread).
+constexpr int kPostNormPerThread = 16;
+
+__global__ void hcPostMixNormKernel(float *res, const float *block,
+                                    const float *injw, const float *gamma,
+                                    float *xn, int64_t hc, int64_t E,
+                                    float eps) {
+  __shared__ float scratch[32];
+  const int64_t ts = blockIdx.x; // t * hc + s
+  const int64_t t = ts / hc, s = ts % hc;
+  const float w = injw[ts];
+  float v[kPostNormPerThread];
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kPostNormPerThread; ++i) {
+    const int64_t e = threadIdx.x + static_cast<int64_t>(i) * blockDim.x;
+    v[i] = 0.0f;
+    if (e < E) {
+      v[i] = res[ts * E + e] + block[t * E + e] * w;
+      res[ts * E + e] = v[i];
+      sum += v[i] * v[i];
+    }
+  }
+  sum = blockSum(sum, scratch);
+  const float scale = rsqrtf(sum / static_cast<float>(E) + eps);
+  const float *g = gamma + s * E;
+#pragma unroll
+  for (int i = 0; i < kPostNormPerThread; ++i) {
+    const int64_t e = threadIdx.x + static_cast<int64_t>(i) * blockDim.x;
+    if (e < E)
+      xn[ts * E + e] = v[i] * scale * g[e];
+  }
+}
+
 template <typename W> __device__ inline float loadWeight(const W *w, int64_t i);
 template <> __device__ inline float loadWeight<float>(const float *w, int64_t i) {
   return w[i];
@@ -866,6 +901,18 @@ hipError_t hcPostMix(hipStream_t s, float *res, const float *block,
   (void)hipGetLastError();
   hipLaunchKernelGGL(hcPostMixKernel, dim3(blocksFor(T * hc * E)),
                      dim3(kBlock), 0, s, res, block, injw, T, hc, E);
+  return launched();
+}
+
+hipError_t hcPostMixNorm(hipStream_t s, float *res, const float *block,
+                         const float *injw, const float *gamma, float *xn,
+                         int64_t T, int64_t hc, int64_t E, float eps) {
+  if (E > kBlock * kPostNormPerThread)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcPostMixNormKernel, dim3(static_cast<unsigned>(T * hc)),
+                     dim3(kBlock), 0, s, res, block, injw, gamma, xn, hc, E,
+                     eps);
   return launched();
 }
 

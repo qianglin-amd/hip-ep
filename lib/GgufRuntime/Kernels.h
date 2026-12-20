@@ -59,6 +59,12 @@ hipError_t hcPreMix(hipStream_t s, const float *xn, const float *gate,
 hipError_t hcPostMix(hipStream_t s, float *res, const float *block,
                      const float *injw, int64_t T, int64_t hc, int64_t E);
 
+// hcPostMix, then the next mixer's grouped RMSNorm of the new streams into
+// xn [T, hc, E] (gain row s of gamma [hc, E] for stream s), in one pass.
+hipError_t hcPostMixNorm(hipStream_t s, float *res, const float *block,
+                         const float *injw, const float *gamma, float *xn,
+                         int64_t T, int64_t hc, int64_t E, float eps);
+
 // out [M, N] = act [M, K] * w^T for a dense weight w [N, K] of GGML type
 // F32, F16 or BF16.
 hipError_t denseMatmul(hipStream_t s, const float *act, const void *w,

@@ -366,9 +366,9 @@ void Qwen4Engine::pleRows(const int32_t *tokens, int64_t T,
 
 void Qwen4Engine::hcMix(const float *res, const Tensor &norm,
                         const Tensor &downInject, const Tensor &up, float *out,
-                        float *injw, int64_t T) {
+                        float *injw, int64_t T, bool normed) {
   const int64_t E = hp_.nEmbd, hc = hp_.hc, lr = up.ne[0];
-  {
+  if (!normed) {
     HIPEP_PROFILE("hc.norm");
     HIPEP_HIP(kernels::rmsNormRows(stream_, res, E,
                                    static_cast<const float *>(norm.data), hc,
@@ -732,26 +732,39 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken) {
                                      ops_->errorFlag()));
   }
 
+  // Each post-mix also norms the streams for the mixer that follows it,
+  // unless PLE (which reads the streams itself) or the head comes next.
   const std::vector<Qwen4Layer> &layers = model_.layers();
+  bool normed = false;
   for (size_t il = 0; il < layers.size(); ++il) {
     const Qwen4Layer &L = layers[il];
     if (L.ple)
       ple(L, T);
-    hcMix(res_, L.hcAttnNorm, L.hcAttnDownInject, L.hcAttnUp, cur_, injw_, T);
+    hcMix(res_, L.hcAttnNorm, L.hcAttnDownInject, L.hcAttnUp, cur_, injw_, T,
+          normed && !L.ple);
     if (L.recurrent)
       gatedDeltaRule(L, slot_[il], T);
     else
       attention(L, slot_[il], T, oneToken);
     {
       HIPEP_PROFILE("hc.postmix");
-      HIPEP_HIP(kernels::hcPostMix(stream_, res_, blk_, injw_, T, hc, E));
+      HIPEP_HIP(kernels::hcPostMixNorm(
+          stream_, res_, blk_, injw_, static_cast<const float *>(L.hcFfnNorm.data),
+          xn_, T, hc, E, hp_.rmsEps));
     }
-    hcMix(res_, L.hcFfnNorm, L.hcFfnDownInject, L.hcFfnUp, cur_, injw_, T);
+    hcMix(res_, L.hcFfnNorm, L.hcFfnDownInject, L.hcFfnUp, cur_, injw_, T,
+          /*normed=*/true);
     moe(L, T);
-    {
-      HIPEP_PROFILE("hc.postmix");
+    const Qwen4Layer *next = il + 1 < layers.size() ? &layers[il + 1] : nullptr;
+    normed = next && !next->ple;
+    HIPEP_PROFILE("hc.postmix");
+    if (normed)
+      HIPEP_HIP(kernels::hcPostMixNorm(
+          stream_, res_, blk_, injw_,
+          static_cast<const float *>(next->hcAttnNorm.data), xn_, T, hc, E,
+          hp_.rmsEps));
+    else
       HIPEP_HIP(kernels::hcPostMix(stream_, res_, blk_, injw_, T, hc, E));
-    }
   }
 
   if (logitsFrom < T) {
