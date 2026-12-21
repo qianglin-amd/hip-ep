@@ -675,10 +675,24 @@ __global__ void __launch_bounds__(64)
     bool inList[4];
     poolsOf(c, pool, pick, inList);
     const __half *vr[4];
+    // A cell no token of the workgroup attends to - one past the last
+    // token's, or of no listed pool - has a probability of zero, and its
+    // value still reached the sums' rounding: it goes in as +0, so that what
+    // such a cell holds (a later token's row, a rejected draft's) is nothing
+    // to the tokens before it. Only the last steps have any.
+    uint64_t live[4];
+    bool dead = false;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < 4; ++j) {
       vr[j] = vPool + (static_cast<int64_t>(pool[j]) * G + g) * (D * KPOOL) +
               col * 64;
+      live[j] = 0;
+#pragma unroll
+      for (int k = 0; k < KPOOL; ++k)
+        if (inList[j] && static_cast<int64_t>(pool[j]) * KPOOL + k <= rLast)
+          live[j] |= 0xffffull << (16 * k);
+      dead = dead || live[j] != ~0ull;
+    }
     // The rows' maxima rarely rise once the nearest pools are in.
     Float8 cv;
     __builtin_memcpy(&cv, &rescale[c % 2][half][0], sizeof(cv));
@@ -702,6 +716,13 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
       for (int j = 0; j < 4; ++j)
         __builtin_memcpy(quads[j], vr[j] + gn * 16, sizeof(quads[j]));
+      if (dead) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+          for (int x = 0; x < 4; ++x)
+            quads[j][x] &= live[j];
+      }
 #pragma unroll
       for (int x = 0; x < 4; ++x) {
         uint64_t keys[4];

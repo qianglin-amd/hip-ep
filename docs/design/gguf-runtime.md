@@ -337,6 +337,12 @@ for bit as its step would, not merely closely:
   launch. Each token takes the kernel its step would: a pass that crosses
   the budget's pools has tokens of both. The positions of a pass's first
   rows are staged for this, not only the first.
+- **Cells a token does not attend to.** The pool a token is in can hold
+  cells after it: the rows of the pass's later tokens, or of drafts a round
+  before rejected, where a step finds zeros. Their probabilities are zero,
+  yet their values were seen to reach the last bit of the sparse kernel's
+  value products. Its second wave takes the value of a cell that no token of
+  the workgroup attends to as +0.
 
 The MTP block's own rows are not held to this: they only propose.
 `bench --draft N --check` is the test of the whole: it fails to match as
