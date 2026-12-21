@@ -23,10 +23,13 @@ set(HIPEP_GGUF_ARCH ${HIPEP_GGUF_ARCH} PARENT_SCOPE)
 hip_add_library(hipep_gguf STATIC
   GgufFile.cpp
   Qwen4Model.cpp
+  Dflash2Model.cpp
   Qwen4Engine.cpp
   Qwen4Draft.cpp
+  Qwen4Dflash2.cpp
   Ops.cpp
   Dense.hip
+  Dflash2.hip
   Draft.hip
   Kernels.hip
   Moe.hip

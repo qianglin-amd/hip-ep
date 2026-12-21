@@ -27,9 +27,6 @@ namespace hipep::gguf {
 
 namespace {
 
-// Attention's key tiles: a cache window of whole tiles takes the grouped
-// kernel, the rest of the last tile masked.
-constexpr int64_t kKeyTile = 256;
 // The most tokens of a pass that are computed as one-token steps compute
 // them, bit for bit: drafted generation's rounds, whose picks must be those
 // of decoding a token at a time. No more than the products of a few rows
@@ -167,16 +164,21 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   options_.maxBatch = B;
   capacity_ = roundUp(std::max<int64_t>(options.context, 1), kKeyTile);
   if (options.draft > 0) {
-    if (!model.mtp())
+    drafter_ = options.drafter;
+    if (!drafter_ && !model.mtp())
       throw std::runtime_error(
           "the model holds no multi-token prediction block to draft with");
     if (B < 2)
       throw std::runtime_error(
           "drafting needs micro-batches of two tokens or more");
     draft_ = std::min({options.draft, kMaxDraft, B - 1});
+    if (drafter_)
+      draft_ = std::min(draft_, drafter_->hparams().block - 1);
     specRows_ = draft_ + 1;
-    // A captured step holds no row of the MTP block.
+    // A captured step holds no row of a drafter.
     useGraph_ = false;
+    if (options_.draftMinProb < 0.0f)
+      options_.draftMinProb = drafter_ ? 0.6f : 0.4f;
   }
 
   const int64_t E = hp_.nEmbd, hc = hp_.hc, hcE = hc * E;
@@ -198,15 +200,21 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     }
   }
   loWidth = std::max(loWidth, model.headDown.ne[1]);
-  if (draft_ > 0) {
+  const bool mtp = draft_ > 0 && !drafter_;
+  if (mtp) {
     const Qwen4Mtp &m = model.mtp();
     loWidth = std::max({loWidth, m.layer.hcAttnDownInject.ne[1],
                         m.layer.hcFfnDownInject.ne[1], m.headDown.ne[1]});
     mtpSlot_ = attention++;
   }
 
-  ops_ = std::make_unique<Ops>(stream_, B,
-                               std::max({hcE, hp_.ssmInner, hp_.nHead * D, E}));
+  int64_t widest = std::max({hcE, hp_.ssmInner, hp_.nHead * D, E});
+  if (drafter_) {
+    const Dflash2HParams &d = drafter_->hparams();
+    widest = std::max(
+        {widest, d.nFf, static_cast<int64_t>(d.tapLayers.size()) * d.nEmbd});
+  }
+  ops_ = std::make_unique<Ops>(stream_, B, widest);
 
   const int64_t windowFloats = (hp_.ssmConv - 1) * convChannels;
   convSlab_ = alloc<float>(recurrent * windowFloats);
@@ -265,7 +273,7 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   for (const Qwen4Layer &L : model.layers())
     if (!L.recurrent && !L.idxQ)
       qsa_ = false;
-  if (draft_ > 0 && !model.mtp().layer.idxQ)
+  if (mtp && !model.mtp().layer.idxQ)
     qsa_ = false;
   if (qsa_)
     qsaBudget_ = hp_.indexerTopK / kpool;
@@ -403,6 +411,14 @@ void Qwen4Engine::reset() {
         stream_));
   if (carry_)
     HIPEP_HIP(hipMemsetAsync(carry_, 0, hp_.hc * hp_.nEmbd * 4, stream_));
+  if (drafter_) {
+    const Dflash2HParams &d = drafter_->hparams();
+    const size_t bytes = dfRows_ * d.nHeadKv * d.headDim * 2;
+    for (size_t i = 0; i < dfK_.size(); ++i) {
+      HIPEP_HIP(hipMemsetAsync(dfK_[i], 0, bytes, stream_));
+      HIPEP_HIP(hipMemsetAsync(dfV_[i], 0, bytes, stream_));
+    }
+  }
   HIPEP_HIP(hipStreamSynchronize(stream_));
   position_ = 0;
   history_.clear();
@@ -1104,9 +1120,12 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
   } else {
     run(T, wantLogits ? logitsFrom : T, /*oneToken=*/T == 1, logitsHost);
   }
-  // The MTP block's rows for these tokens: each reads the streams after the
-  // token before it, the first the row carried from the pass before.
-  if (draft_ > 0)
+  // The drafter's rows for these tokens. The MTP block's each read the
+  // streams after the token before it, the first the row carried from the
+  // pass before.
+  if (drafter_)
+    dflashInject(T);
+  else if (draft_ > 0)
     mtpRows(tokens_, carry_, res_, res_ + (T - 1) * hp_.hc * hp_.nEmbd, T,
             position_, pos_, /*predict=*/false);
   HIPEP_HIP(hipStreamSynchronize(stream_));
@@ -1149,6 +1168,8 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
       streamsToFloat(T);
       hcMix(res_, L.hcAttnNorm, L.hcAttnDownInject, L.hcAttnUp, cur_, injw_, T);
     }
+    if (drafter_ && tapOf_[il] >= 0)
+      dflashTap(tapOf_[il], T);
     if (L.recurrent)
       gatedDeltaRule(L, slot_[il], T);
     else
@@ -1170,7 +1191,7 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
 
   // The final mixer is the output norm; only the rows asked for go on, as
   // many at a time as logits_ holds. The MTP block reads every row's streams.
-  if (logitsFrom < T || draft_ > 0)
+  if (logitsFrom < T || (draft_ > 0 && !drafter_))
     streamsToFloat(T);
   for (int64_t r = logitsFrom; r < T; r += logitRows_) {
     const int64_t n = std::min(logitRows_, T - r);

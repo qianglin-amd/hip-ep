@@ -31,9 +31,10 @@ library and the HIP runtime on the path.
 
 ```bash
 hipep-gguf info     -m model-00001-of-00002.gguf
-hipep-gguf generate -m model.gguf --tokens 760,6722,314 [-n 32] [-c 4096] [--draft 7]
+hipep-gguf generate -m model.gguf --tokens 760,6722,314 [-n 32] [-c 4096]
+                    [--draft 7 | --drafter drafter.gguf]
 hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-b N] [--prompt ids.txt]
-                    [--draft 7 [--check]]
+                    [--draft 7 | --drafter drafter.gguf] [--check]
 hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]
 ```
 
@@ -41,10 +42,13 @@ hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]
 drafted tokens a round, at most 7 (see
 [Drafted generation](#drafted-generation)); `--draft-p P` sets the confidence
 a draft is run at and `--draft-exact` picks drafts with the output head
-itself. `bench --check` also decodes the same tokens without drafts: the
-drafted sequence must be that one, and the distribution after it the same.
-It reports where they part if they do, and by how much the undrafted pick
-led there.
+itself. `--drafter F` takes the drafts from a DFlash2 drafter instead, a
+GGUF file of its own (see
+[Drafts from a DFlash2 drafter](#drafts-from-a-dflash2-drafter)); `--draft`
+then defaults to 7. `bench --check` also decodes the same tokens without
+drafts: the drafted sequence must be that one, and the distribution after it
+the same. It reports where they part if they do, and by how much the
+undrafted pick led there.
 
 A split model is opened by its first shard; the others are found by name.
 `kld` reads the log-probabilities `llama-perplexity --kl-divergence-base`
@@ -85,6 +89,7 @@ a few percent more in total, and is the one to decide by.
 | `WmmaProduct.h` | the device code `Moe` and `Dense` share: a block of rows staged through shared memory against weight rows dequantized in registers |
 | `Qsa` | sparse attention: pooled keys, scores, selection and the attention kernel (`Qsa.h`) |
 | `Qwen4Draft.cpp`, `Draft` | drafted generation: the MTP block's passes, the speculative pass and its commit, and their kernels (`Draft.h`) |
+| `Dflash2Model`, `Qwen4Dflash2.cpp`, `Dflash2` | a DFlash2 drafter: its file, its pass over a block of drafts, and that pass's kernels (`Dflash2.h`) |
 
 ## The forward pass
 
@@ -303,6 +308,54 @@ block's key and value rows, a few percent of prefill at most. A round that
 drafts nothing costs a little more than a one-token step: the MTP block's
 row, and kernel launches that the step replays as a graph.
 
+### Drafts from a DFlash2 drafter
+
+`EngineOptions::drafter` (`--drafter`) replaces the MTP block as the source
+of a round's drafts; speculate and commit are the same. A DFlash2 drafter
+(`Dflash2Model`, GGUF architecture `qwen3_dflash2`) is a small transformer
+of its own that drafts a whole block in one pass: the block is the token the
+round runs first followed by mask tokens, at the positions the round's pass
+would run them at, and the drafter's row for each mask is a draft. It has no
+embedding or head: the block's rows are the model's embeddings and its
+drafts are picked through the model's output head.
+
+- **Features.** The drafter sees the sequence through the model, not through
+  its tokens: for some of the model's layers, the mix of the hyper-connection
+  streams that the layer's block reads. A pass leaves those rows aside as it
+  reaches each such layer (`dflashTap`). The GGUF file does not name the
+  layers; they are the ones this drafter was trained on
+  (`Dflash2Model.cpp`).
+- **Context.** The rows the sequence keeps - a prompt's, and of a round's
+  pass those `commit()` kept - are projected to the drafter's width, normed,
+  and written as keys and values into a cache of each drafter layer
+  (`dflashInject`), at their positions. The drafter attends over a sliding
+  window, so of a long pass only the last window's rows are taken.
+- **Block.** Each layer runs a causal dynamic convolution before and after
+  its attention and its feed-forward (a row and the one before it, with
+  weights the row itself projects, per channel group, on top of learned
+  ones), and attends to the cached rows in its window and to the block's
+  rows up to its own. The block's keys and values go to the cache rows after
+  the sequence's, which the rows of the tokens that take those positions
+  overwrite before another block reads them.
+- **Selector.** The output head gives each draft row its 16 best tokens
+  (`dflash2::topK`: they are in the 16 runs of 16 consecutive tokens whose
+  largest logits are greatest, so the logits are read once). The drafts
+  are then picked in order, each among its row's candidates by the head's
+  logit plus a low-rank score of the candidate against the token picked
+  before it (`dflash2::selectorWalk`); the confidence of a draft is its
+  probability among those candidates.
+- **Gate.** A round's drafts end at the first whose confidence is below
+  `EngineOptions::draftMinProb`. Unlike the MTP block's it is the
+  probability of that draft alone, as the drafter's selector is trained to
+  give it; the product over the drafts so far gates no better.
+
+A drafter's pass reads its own weights and the output head once a round, for
+up to seven drafts, where the MTP block reads itself and a sketch of the
+head once a draft. It costs more than a round's MTP drafts when few of them
+are kept and less when many are: it gains on text it drafts well and loses
+to the MTP block, or to decoding without drafts, on text it does not. The
+drafted sequence is the undrafted one either way.
+
 ### A round's pass is a pass of steps
 
 A draft stands when it equals the pick of the row before it. The drafted
@@ -359,6 +412,11 @@ soon as one token of a pass is not its step's.
   multiples of 256. The dense products need gfx11, weights of Q8_0, F32 or
   BF16 and rows of a multiple of 256 values; the mixer's, four streams.
 - Most activation buffers hold a whole micro-batch, whichever path it takes.
+- A DFlash2 drafter must be of the model's width and vocabulary, with
+  weights of types the K-quant kernels read (its selector's tables Q8_0),
+  blocks of at most 8 tokens, a selector over at most 16 candidates a row,
+  and heads the dense attention kernel takes. Which of the model's layers it
+  reads is fixed in `Dflash2Model.cpp`, not read from its file.
 - Drafted generation is greedy only, launches its kernels each step (no HIP
   graph), and screens the head only when it is Q8_0; other heads are read
   whole for each draft. Its sequence is the undrafted one bit for bit when

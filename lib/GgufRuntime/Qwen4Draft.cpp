@@ -52,6 +52,10 @@ void Qwen4Engine::setUpDrafts() {
   carry_ = alloc<float>(hcE);
   specTop_ = alloc<int32_t>(specRows_);
   stageTop_ = allocPinned<int32_t>(specRows_);
+  if (drafter_) {
+    setUpDflash();
+    return;
+  }
   draftTok_ = alloc<int32_t>(draft_);
   stageDraftTok_ = allocPinned<int32_t>(draft_);
   draftProb_ = alloc<float>(draft_);
@@ -284,8 +288,12 @@ void Qwen4Engine::generate(int32_t token, std::vector<int32_t> &out) {
   if (position_ + 1 > capacity_)
     throw std::runtime_error("the sequence would pass the context of " +
                              std::to_string(capacity_) + " tokens");
-  if (draftPos_ != position_ || draftToken_ != token)
-    draftAfter(&token, 1, carry_, nullptr, nullptr, position_);
+  if (draftPos_ != position_ || draftToken_ != token) {
+    if (drafter_)
+      dflashDraft(token);
+    else
+      draftAfter(&token, 1, carry_, nullptr, nullptr, position_);
+  }
   const int64_t n = static_cast<int64_t>(drafts_.size());
   std::vector<int32_t> rows(1, token);
   rows.insert(rows.end(), drafts_.begin(), drafts_.end());
@@ -303,6 +311,13 @@ void Qwen4Engine::generate(int32_t token, std::vector<int32_t> &out) {
   if (position_ >= capacity_) {
     draftPos_ = -1;
     HIPEP_HIP(hipStreamSynchronize(stream_));
+    return;
+  }
+  // The rows the sequence kept enter a DFlash2 drafter's caches, and the
+  // model's own next token, after them, drafts the next round.
+  if (drafter_) {
+    dflashInject(kept + 1);
+    dflashDraft(out.back());
     return;
   }
   // The tokens after `token` that the sequence now holds enter the MTP

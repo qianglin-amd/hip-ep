@@ -8,20 +8,24 @@
 //   hipep-gguf info     -m model.gguf
 //   hipep-gguf kld      -m model.gguf --base base.kld [--chunks N]
 //   hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3]
-//                       [--prompt ids.txt] [--draft 7]
+//                       [--prompt ids.txt] [--draft 7] [--drafter d.gguf]
 //   hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [--draft 7]
+//                       [--drafter d.gguf]
 //
 // `bench` prefills made-up token ids, or the first -p ids of --prompt (a text
 // file of decimal ids, as `llama-tokenize --ids` prints).
 // --draft N decodes in rounds of up to N tokens drafted by the model's MTP
 // block (--draft-p: the least chance of being kept a draft is run at;
-// --draft-exact: drafts picked by the output head itself, not its sketch).
+// --draft-exact: drafts picked by the output head itself, not its sketch),
+// or, with --drafter, by that DFlash2 drafter, a block of drafts a pass
+// (--draft-p: the least confidence of its selector a draft is run at).
 // `bench --check` also decodes without drafts and reports where the two
 // sequences part and how far apart the states they leave are.
 // `kld` reads the log-probabilities llama-perplexity wrote with
 // --kl-divergence-base and compares this runtime's against them, as
 // llama-perplexity --kl-divergence does.
 
+#include "Dflash2Model.h"
 #include "Qwen4Engine.h"
 #include "Qwen4Model.h"
 
@@ -36,6 +40,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -91,10 +96,15 @@ void usage() {
       "                      [--prompt ids.txt] [--draft 7 [--check]]\n"
       "  hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [-c 4096]\n"
       "                      [--draft 7]\n"
-      "drafted decoding (the model's MTP block):\n"
+      "drafted decoding:\n"
       "  --draft N        tokens drafted a round at most\n"
-      "  --draft-p P      least chance of being kept a draft is run at\n"
-      "  --draft-exact    drafts picked by the output head, not its sketch\n"
+      "  --drafter F      drafts by the DFlash2 drafter F (a GGUF file), not\n"
+      "                   the model's MTP block; --draft 7 unless given\n"
+      "  --draft-p P      least confidence a draft is run at: the MTP\n"
+      "                   block's chance that it and the drafts before it\n"
+      "                   are kept, a DFlash2 selector's of the draft alone\n"
+      "  --draft-exact    MTP drafts picked by the output head, not its "
+      "sketch\n"
       "  --check          bench: compare with decoding without drafts\n");
 }
 
@@ -123,9 +133,12 @@ double divergence(const float *p, const float *q, int64_t n) {
   return kl;
 }
 
-EngineOptions engineOptions(const Args &a, int64_t minContext) {
+EngineOptions engineOptions(const Args &a, const Dflash2Model *drafter,
+                            int64_t minContext) {
   EngineOptions o;
-  o.draft = std::min(a.getInt("draft", 0), Qwen4Engine::kMaxDraft);
+  o.drafter = drafter;
+  o.draft = std::min(a.getInt("draft", drafter ? Qwen4Engine::kMaxDraft : 0),
+                     Qwen4Engine::kMaxDraft);
   o.draftMinProb = a.getFloat("draft-p", o.draftMinProb);
   o.draftScreen = !a.options.count("draft-exact");
   // A round's pass runs up to draft tokens past the ones it keeps.
@@ -230,7 +243,8 @@ void compareRow(const float *logits, const uint16_t *base, int64_t nVocab,
   ++k.count;
 }
 
-int runKld(const Qwen4Model &model, const Args &a) {
+int runKld(const Qwen4Model &model, const Dflash2Model *drafter,
+           const Args &a) {
   std::ifstream in(a.get("base"), std::ios::binary);
   if (!in)
     throw std::runtime_error("cannot open --base " + a.get("base"));
@@ -255,7 +269,7 @@ int runKld(const Qwen4Model &model, const Args &a) {
   const int64_t nv = 2 * ((nVocab + 1) / 2) + 4;
   std::vector<uint16_t> base(static_cast<size_t>(rows * nv));
 
-  EngineOptions o = engineOptions(a, nCtx);
+  EngineOptions o = engineOptions(a, drafter, nCtx);
   if (!a.options.count("b"))
     o.maxBatch = nCtx;
   Qwen4Engine engine(model, o);
@@ -319,10 +333,11 @@ std::vector<int32_t> readTokenIds(const std::string &path) {
   return ids;
 }
 
-int runBench(const Qwen4Model &model, const Args &a) {
+int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
+             const Args &a) {
   const int64_t p = a.getInt("p", 512), n = a.getInt("n", 128),
                 reps = a.getInt("r", 3);
-  EngineOptions o = engineOptions(a, p + n + 1);
+  EngineOptions o = engineOptions(a, drafter, p + n + 1);
   if (!a.options.count("b"))
     o.maxBatch = std::max<int64_t>(p, 1);
   Qwen4Engine engine(model, o);
@@ -480,7 +495,8 @@ int runBench(const Qwen4Model &model, const Args &a) {
   return 0;
 }
 
-int runGenerate(const Qwen4Model &model, const Args &a) {
+int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
+                const Args &a) {
   std::vector<int32_t> prompt;
   std::stringstream ss(a.get("tokens"));
   for (std::string item; std::getline(ss, item, ',');)
@@ -489,7 +505,7 @@ int runGenerate(const Qwen4Model &model, const Args &a) {
   if (prompt.empty())
     throw std::runtime_error("generate needs --tokens id,id,...");
   const int64_t n = a.getInt("n", 32);
-  const EngineOptions o = engineOptions(a, prompt.size() + n + 1);
+  const EngineOptions o = engineOptions(a, drafter, prompt.size() + n + 1);
   Qwen4Engine engine(model, o);
   std::vector<float> logits;
   auto start = std::chrono::steady_clock::now();
@@ -542,12 +558,15 @@ int main(int argc, char **argv) {
     auto model = Qwen4Model::load(a.get("m"), /*verbose=*/true);
     if (a.command == "info")
       return runInfo(*model);
+    std::unique_ptr<Dflash2Model> drafter;
+    if (a.options.count("drafter"))
+      drafter = Dflash2Model::load(a.get("drafter"), /*verbose=*/true);
     if (a.command == "kld")
-      return runKld(*model, a);
+      return runKld(*model, drafter.get(), a);
     if (a.command == "bench")
-      return runBench(*model, a);
+      return runBench(*model, drafter.get(), a);
     if (a.command == "generate")
-      return runGenerate(*model, a);
+      return runGenerate(*model, drafter.get(), a);
     usage();
     return 2;
   } catch (const std::exception &e) {

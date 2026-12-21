@@ -12,11 +12,13 @@
 // follows the sequence too, and generate() decodes a round at a time: the
 // block drafts the tokens after the next one, one pass runs them all, and the
 // sequence keeps the ones the model itself would have produced
-// (Qwen4Draft.cpp).
+// (Qwen4Draft.cpp). With EngineOptions::drafter the drafts are a DFlash2
+// drafter's instead, a block of them a pass of its own (Qwen4Dflash2.cpp).
 
 #ifndef HIPEP_GGUF_QWEN4ENGINE_H
 #define HIPEP_GGUF_QWEN4ENGINE_H
 
+#include "Dflash2Model.h"
 #include "Ops.h"
 #include "Qwen4Model.h"
 
@@ -35,16 +37,21 @@ struct EngineOptions {
   int64_t context = 4096; // tokens the caches hold
   int64_t maxBatch = 512; // tokens a micro-batch runs at once
   // Tokens a round of generate() drafts at most (up to kMaxDraft, and fewer
-  // than maxBatch); 0: the MTP block is not run and generate() is not there.
+  // than maxBatch); 0: no drafter is run and generate() is not there.
   int64_t draft = 0;
-  // A round's drafts end where the MTP block's probabilities of them, one
-  // times the next, fall below this: the chance that the model keeps a draft
-  // and every one before it. A pass over a token it rejects is work thrown
-  // away.
-  float draftMinProb = 0.4f;
-  // Drafts are picked among the tokens a sketch of the output head ranks
-  // best (draft::screen; a Q8_0 head). false: by the head itself, a read of
-  // it a draft.
+  // What drafts them: this DFlash2 drafter (whose blocks also bound `draft`),
+  // or, when null, the model's MTP block.
+  const Dflash2Model *drafter = nullptr;
+  // A round's drafts end where the drafter's confidence falls below this. The
+  // MTP block's is its probabilities of the drafts so far, one times the
+  // next: the chance that the model keeps a draft and every one before it. A
+  // DFlash2 drafter's is its selector's probability of the draft alone. A
+  // pass over a token the model rejects is work thrown away. Negative: 0.4
+  // for the MTP block, 0.6 for a DFlash2 drafter.
+  float draftMinProb = -1.0f;
+  // The MTP block's drafts are picked among the tokens a sketch of the output
+  // head ranks best (draft::screen; a Q8_0 head). false: by the head itself,
+  // a read of it a draft.
   bool draftScreen = true;
 };
 
@@ -74,7 +81,7 @@ public:
   // A round of greedy generation with drafts (EngineOptions::draft). `token`
   // follows the sequence: the caller's pick from the last logits, or the last
   // token the round before returned. It is run together with the tokens the
-  // MTP block drafts after it, and `out` is how the model itself goes on: the
+  // drafter drafts after it, and `out` is how the model itself goes on: the
   // drafts it agrees with, then its own next token, which the sequence does
   // not hold yet (one to draft + 1 tokens).
   void generate(int32_t token, std::vector<int32_t> &out);
@@ -83,6 +90,9 @@ public:
   // them is one whose every token is computed as its one-token step would
   // compute it, so a round's picks are the picks of greedy decoding.
   static constexpr int64_t kMaxDraft = 7;
+  // Attention's key tiles: a cache window of whole tiles takes the grouped
+  // kernel, the rest of the last tile masked.
+  static constexpr int64_t kKeyTile = 256;
 
   int64_t position() const { return position_; }
   int64_t context() const { return capacity_; }
@@ -209,6 +219,16 @@ private:
   // tokens the block predicts after the last of them.
   void draftAfter(const int32_t *tokens, int64_t R, const float *first,
                   const float *rest, const float *carryFrom, int64_t pos);
+
+  // A DFlash2 drafter's drafts (Qwen4Dflash2.cpp).
+  void setUpDflash();
+  // Feature `tap` of the pass's T rows: the mix the layer being run reads.
+  void dflashTap(int64_t tap, int64_t T);
+  // The first n rows of the last pass, whose features dfTaps_ holds, enter
+  // the drafter's caches at the positions the pass ran them at (pos_).
+  void dflashInject(int64_t n);
+  // drafts_: the drafter's block after `token` at the sequence's position.
+  void dflashDraft(int32_t token);
 
   const Qwen4Model &model_;
   const Qwen4HParams &hp_;
@@ -372,6 +392,34 @@ private:
   int32_t draftToken_ = -1;
   int64_t draftPos_ = -1;
   DraftStats draftStats_;
+
+  // A DFlash2 drafter (null: the drafts are the MTP block's).
+  const Dflash2Model *drafter_ = nullptr;
+  // Per trunk layer: which feature the mix it reads is, or -1.
+  std::vector<int64_t> tapOf_;
+  // Per drafter layer, the keys and values of the sequence's tokens at their
+  // positions' rows, and of the block being drafted at the rows after them
+  // (binary16, dfRows_ rows of [KV heads, head]).
+  std::vector<void *> dfK_, dfV_;
+  int64_t dfRows_ = 0;
+  // A pass's rows: their features, the features' projection, and a layer's
+  // keys and values of them.
+  float *dfTaps_ = nullptr, *dfCtx_ = nullptr, *dfKraw_ = nullptr,
+        *dfVraw_ = nullptr;
+  // A block: its tokens and first position (device, and staged), its rows
+  // through a layer, and what attention needs.
+  int32_t *dfBlock_ = nullptr, *stageDfBlock_ = nullptr;
+  int64_t *dfPos_ = nullptr, *stageDfPos_ = nullptr;
+  float *dfX_ = nullptr, *dfH_ = nullptr, *dfDyn_ = nullptr, *dfConv_ = nullptr,
+        *dfQ_ = nullptr, *dfQrot_ = nullptr, *dfAttn_ = nullptr,
+        *dfOut_ = nullptr, *dfFfn_ = nullptr, *dfFfnGate_ = nullptr;
+  void *dfQ8_ = nullptr, *dfMask_ = nullptr, *dfScratch_ = nullptr;
+  size_t dfScratchBytes_ = 0;
+  // The selector: each row's candidates, their logits and the row's
+  // projection, then the walk's picks and confidences (device, and staged).
+  int32_t *dfCand_ = nullptr, *dfPick_ = nullptr, *stageDfPick_ = nullptr;
+  float *dfUnary_ = nullptr, *dfSel_ = nullptr, *dfConf_ = nullptr,
+        *stageDfConf_ = nullptr, *dfRunMax_ = nullptr;
 };
 
 } // namespace hipep::gguf
