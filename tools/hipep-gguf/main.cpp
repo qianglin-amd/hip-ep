@@ -9,11 +9,14 @@
 //   hipep-gguf kld      -m model.gguf --base base.kld [--chunks N]
 //   hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3]
 //                       [--prompt ids.txt] [--draft 7] [--drafter d.gguf]
-//   hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [--draft 7]
-//                       [--drafter d.gguf]
+//   hipep-gguf generate -m model.gguf --tokens 1,2,3 | --prompt ids.txt
+//                       [-n 32] [-b N] [--draft 7] [--drafter d.gguf]
 //
 // `bench` prefills made-up token ids, or the first -p ids of --prompt (a text
-// file of decimal ids, as `llama-tokenize --ids` prints).
+// file of decimal ids, as `llama-tokenize --ids` prints); `generate` the ids
+// of --tokens or all of --prompt's. Both prefill the prompt as one
+// micro-batch unless -b gives another (generate: as far as the device's free
+// memory holds one).
 // A step without drafts leaves its pick, the token of its largest logit, made
 // with a sketch of the output head (--pick-exact: by a pass over the head,
 // as are then the picks of a drafted round's pass and a DFlash2 drafter's
@@ -101,8 +104,8 @@ void usage() {
       "512]\n"
       "  hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-c 4096]\n"
       "                      [--prompt ids.txt] [--draft 7] [--check]\n"
-      "  hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [-c 4096]\n"
-      "                      [--draft 7]\n"
+      "  hipep-gguf generate -m model.gguf --tokens 1,2,3 | --prompt ids.txt\n"
+      "                      [-n 32] [-c 4096] [-b N] [--draft 7]\n"
       "drafted decoding:\n"
       "  --draft N        tokens drafted a round at most\n"
       "  --drafter F      drafts by the DFlash2 drafter F (a GGUF file), not\n"
@@ -555,17 +558,46 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
   return 0;
 }
 
+// The micro-batch a prompt of `tokens` is prefilled in unless -b gives one:
+// the whole prompt where the device holds a micro-batch's buffers for it.
+// The experts' weights pass through memory once a micro-batch, so a long
+// prompt takes a third longer 512 tokens at a time than at once.
+int64_t promptBatch(int64_t tokens) {
+  constexpr int64_t kLeast = 512, kMost = 32768;
+  // About what the buffers take a row of a micro-batch, and the part of the
+  // device's free memory they may.
+  constexpr double kRowBytes = 1024.0 * 1024.0, kShare = 0.6;
+  int64_t rows = std::min(std::max(tokens, kLeast), kMost);
+  size_t free = 0, total = 0;
+  if (hipMemGetInfo(&free, &total) != hipSuccess)
+    return kLeast;
+  while (rows > kLeast && rows * kRowBytes > kShare * static_cast<double>(free))
+    rows = (rows + 1) / 2;
+  return rows;
+}
+
 int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
                 const Args &a) {
   std::vector<int32_t> prompt;
-  std::stringstream ss(a.get("tokens"));
-  for (std::string item; std::getline(ss, item, ',');)
-    if (!item.empty())
-      prompt.push_back(static_cast<int32_t>(std::stol(item)));
+  if (a.options.count("prompt")) {
+    prompt = readTokenIds(a.get("prompt"));
+  } else {
+    std::stringstream ss(a.get("tokens"));
+    for (std::string item; std::getline(ss, item, ',');)
+      if (!item.empty())
+        prompt.push_back(static_cast<int32_t>(std::stol(item)));
+  }
   if (prompt.empty())
-    throw std::runtime_error("generate needs --tokens id,id,...");
+    throw std::runtime_error(
+        "generate needs --tokens id,id,... or --prompt ids.txt");
+  for (int32_t t : prompt)
+    if (t < 0 || t >= model.hparams().nVocab)
+      throw std::runtime_error("the prompt holds a token outside the "
+                               "vocabulary");
   const int64_t n = a.getInt("n", 32);
-  const EngineOptions o = engineOptions(a, drafter, prompt.size() + n + 1);
+  EngineOptions o = engineOptions(a, drafter, prompt.size() + n + 1);
+  if (!a.options.count("b"))
+    o.maxBatch = promptBatch(static_cast<int64_t>(prompt.size()));
   Qwen4Engine engine(model, o);
   const bool wholeLogits = a.options.count("logits") > 0;
   std::vector<float> logits;
@@ -595,11 +627,12 @@ int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
   for (size_t i = 0; i < out.size(); ++i)
     std::printf("%s%d", i ? "," : "", out[i]);
   std::printf("\n");
-  std::fprintf(
-      stderr,
-      "prefill %zu tokens in %.3f s, %zu tokens decoded at %.2f tokens/s\n",
-      prompt.size(), prefill, out.size() - 1,
-      out.size() > 1 ? (out.size() - 1) / decode : 0.0);
+  std::fprintf(stderr,
+               "prefill %zu tokens in %.3f s (micro-batches of %lld), %zu "
+               "tokens decoded at %.2f tokens/s\n",
+               prompt.size(), prefill, static_cast<long long>(o.maxBatch),
+               out.size() - 1,
+               out.size() > 1 ? (out.size() - 1) / decode : 0.0);
   if (o.draft > 0)
     printDraftStats(engine.draftStats(), static_cast<int64_t>(out.size()) - 1);
   else

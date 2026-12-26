@@ -246,6 +246,17 @@ private:
   // attended.
   void attention(const Qwen4Layer &L, int64_t slot, int64_t T, bool oneToken,
                  bool keysOnly = false);
+  // Whether the last layer of a pass of T rows, logits wanted from row
+  // logitsFrom, runs as lastRow(): nothing reads what that layer makes of a
+  // row but the row's logits (and the MTP block, which reads every row's), so
+  // a long pass that wants at most its last row's stops the others at the
+  // layer's caches.
+  bool endsInLastRow(int64_t T, int64_t logitsFrom) const;
+  // The last layer L (attention) of such a pass, after its first mixer: the
+  // rows before the last leave their keys and values, and the last one, with
+  // `wanted`, goes on as a step at its own position, its streams left at
+  // row 0 of res_.
+  void lastRow(const Qwen4Layer &L, int64_t slot, int64_t T, bool wanted);
   void moe(const Qwen4Layer &L, int64_t T);
   void pleRows(const int32_t *tokens, int64_t T, std::vector<int32_t> &rows);
   // The custom kernels' format of a packed weight.
@@ -325,8 +336,10 @@ private:
   int32_t *stageTokens_ = nullptr;
   int32_t *stagePle_ = nullptr;
   // Device: the pass's first rows' positions, then the terms the delta
-  // rules' logs hold (ruleHeldDev_ reads it there), then signal_.
+  // rules' logs hold (ruleHeldDev_ reads it there), then signal_, then the
+  // pass's last row's position (lastPos_).
   int64_t *pos_ = nullptr;
+  int64_t *lastPos_ = nullptr;
   // What the blocks of a launch that wait for others of it count in: zero
   // when a pass starts (staged), and signalBase_ once the launches so far
   // are done. late_ is set by a block that waited in vain; it is copied to

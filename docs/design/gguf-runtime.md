@@ -31,7 +31,8 @@ library and the HIP runtime on the path.
 
 ```bash
 hipep-gguf info     -m model-00001-of-00002.gguf
-hipep-gguf generate -m model.gguf --tokens 760,6722,314 [-n 32] [-c 4096]
+hipep-gguf generate -m model.gguf --tokens 760,6722,314 | --prompt ids.txt
+                    [-n 32] [-c 4096] [-b N]
                     [--draft 7 | --drafter drafter.gguf]
 hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-b N] [--prompt ids.txt]
                     [--draft 7 | --drafter drafter.gguf] [--check]
@@ -70,10 +71,14 @@ sets the micro-batch, so `-b 1` checks the one-token path.
 `bench` prefills made-up token ids, or the first `-p` ids of `--prompt`, a
 text file of decimal ids as `llama-tokenize --ids` prints: what sparse
 attention selects, and so its cost, follows the tokens, and real text selects
-far more alike from token to token than made-up ids do. Without `-b` the
-prompt is one micro-batch. A larger micro-batch reads the expert weights
-fewer times a token and is faster for it, at the cost of activation buffers
-that grow with it.
+far more alike from token to token than made-up ids do. `generate` takes its
+prompt from `--tokens` or from all of such a file. Without `-b` the prompt is
+one micro-batch: of `bench` always, of `generate` where about a mebibyte a
+row fits in six tenths of the device's free memory, and halved until it does
+otherwise. A larger micro-batch reads the expert weights fewer times a token
+and is faster for it, at the cost of activation buffers that grow with it: a
+prompt of 32768 tokens takes about a third longer 512 tokens at a time than
+at once.
 
 | Environment | |
 |---|---|
@@ -124,6 +129,18 @@ sigmoid of one dot product. One layer first adds PLE, n-gram hash embeddings:
 the hashes are computed on the host from the sequence's tokens, the rows
 gathered from the packed table, and a gated value and its dilated causal
 convolution added to every stream. The final mixer is the output norm.
+
+Nothing reads what the last layer makes of a row but that row's logits, and
+the MTP block where it drafts. A pass of 1024 rows or more that is asked for
+its last row's logits at most, a prompt's micro-batch, therefore stops the
+other rows at that layer's caches (`Qwen4Engine::lastRow()`): they leave
+their keys and values, as the rows the MTP block only caches do, and the
+last row goes on alone as a step at its own position. That is the layer's
+attention, mixer and experts saved for all rows but one, about 3 % of a long
+prompt's prefill. The last row's logits are then the step path's, which
+agree with the pass's as two paths over the same weights do (a KL divergence
+of 2e-7 at 32768 tokens); shorter passes, and passes asked for more rows
+(`kld`, a drafted round), run as before.
 
 What a step reads from the host (its position, tokens and PLE rows) is staged
 in pinned memory and copied into device memory ahead of the work. Every

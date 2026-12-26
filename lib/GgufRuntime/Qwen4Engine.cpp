@@ -53,6 +53,11 @@ constexpr int64_t kMixerRows = 384;
 // Rows the gated delta rule takes at a time between its projections
 // (Qwen4Engine::gatedDeltaRule); whole chunks of the chunked rule.
 constexpr int64_t kRuleRows = 1024;
+// Rows from which a pass that wants at most its last row's logits stops the
+// others at the last layer's caches (endsInLastRow). Below, what that saves
+// is within a pass's noise, and the pass stays the one its rows have
+// together.
+constexpr int64_t kLastRowTokens = 1024;
 // Rows of logits the head computes at a time.
 constexpr int64_t kLogitRows = 512;
 
@@ -242,11 +247,12 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     pleState_ = alloc<float>((hp_.pleConv - 1) * hp_.pleNgram * hcE);
 
   tokens_ = alloc<int32_t>(B);
-  pos_ = alloc<int64_t>(kStepRows + 2);
+  pos_ = alloc<int64_t>(kStepRows + 3);
   ruleHeldDev_ = reinterpret_cast<const int32_t *>(pos_ + kStepRows);
   signal_ = reinterpret_cast<int32_t *>(pos_ + kStepRows + 1);
+  lastPos_ = pos_ + kStepRows + 2;
   HIPEP_HIP(hipHostMalloc(reinterpret_cast<void **>(&stagePos_),
-                          (kStepRows + 2) * sizeof(int64_t)));
+                          (kStepRows + 3) * sizeof(int64_t)));
   HIPEP_HIP(hipHostMalloc(reinterpret_cast<void **>(&stageTokens_),
                           B * sizeof(int32_t)));
   HIPEP_HIP(
@@ -1072,6 +1078,61 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
   blockProduct(y_, half ? y16_ : nullptr, L.wo, T);
 }
 
+bool Qwen4Engine::endsInLastRow(int64_t T, int64_t logitsFrom) const {
+  const std::vector<Qwen4Layer> &layers = model_.layers();
+  return T >= kLastRowTokens && logitsFrom >= T - 1 &&
+         !(draft_ > 0 && !drafter_) && !spec_ && !layers.empty() &&
+         !layers.back().recurrent && !layers.back().ple;
+}
+
+void Qwen4Engine::lastRow(const Qwen4Layer &L, int64_t slot, int64_t T,
+                          bool wanted) {
+  const int64_t E = hp_.nEmbd, hc = hp_.hc, hcE = hc * E;
+  const int64_t cached = wanted ? T - 1 : T;
+  attention(L, slot, cached, /*oneToken=*/false, /*keysOnly=*/true);
+  if (!wanted)
+    return;
+  // The last row's input, streams and injection weights to row 0, where a
+  // step reads them.
+  const int64_t at = T - 1;
+  auto move = [&](void *rows, size_t rowBytes) {
+    HIPEP_HIP(hipMemcpyAsync(rows, static_cast<uint8_t *>(rows) + at * rowBytes,
+                             rowBytes, hipMemcpyDeviceToDevice, stream_));
+  };
+  if (curFloat_)
+    move(cur_, E * sizeof(float));
+  else
+    HIPEP_HIP(moe::toFloat(
+        stream_, static_cast<const uint16_t *>(cur16_) + at * E, cur_, E));
+  curHalf_ = false;
+  curFloat_ = true;
+  if (resHalf_) {
+    move(resUnit_, hcE * sizeof(uint16_t));
+    move(resScale_, hc * sizeof(float));
+  } else {
+    move(res_, hcE * sizeof(float));
+  }
+  move(injw_, hc * sizeof(float));
+  const int64_t sequencePosition = position_;
+  int64_t *const sequencePos = pos_;
+  const bool sequenceSelects = stepSelects_;
+  position_ += at;
+  pos_ = lastPos_;
+  stepSelects_ = qsa_ && (position_ + 1) / hp_.indexerKpool > qsaBudget_;
+  attention(L, slot, 1, /*oneToken=*/true);
+  mixAfterBlock(L.hcFfnNorm, L.hcFfnDownInject, L.hcFfnUp, 1);
+  moe(L, 1);
+  streamsToFloat(1);
+  blockToFloat(1);
+  {
+    HIPEP_PROFILE("hc.postmix");
+    HIPEP_HIP(kernels::hcPostMix(stream_, res_, blk_, injw_, 1, hc, E));
+  }
+  position_ = sequencePosition;
+  pos_ = sequencePos;
+  stepSelects_ = sequenceSelects;
+}
+
 void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
                           bool select) {
   const int64_t Di = hp_.indexerDim, Hi = hp_.indexerHeads;
@@ -1338,9 +1399,10 @@ void Qwen4Engine::stage(const int32_t *tokens, int64_t T) {
     stagePos_[t] = position_ + t;
   stagePos_[kStepRows] = ruleHeld_;
   stagePos_[kStepRows + 1] = 0;
+  stagePos_[kStepRows + 2] = position_ + T - 1;
   signalBase_ = 0;
   std::copy(tokens, tokens + T, stageTokens_);
-  HIPEP_HIP(hipMemcpyAsync(pos_, stagePos_, (kStepRows + 2) * sizeof(int64_t),
+  HIPEP_HIP(hipMemcpyAsync(pos_, stagePos_, (kStepRows + 3) * sizeof(int64_t),
                            hipMemcpyHostToDevice, stream_));
   HIPEP_HIP(hipMemcpyAsync(tokens_, stageTokens_, T * sizeof(int32_t),
                            hipMemcpyHostToDevice, stream_));
@@ -1487,6 +1549,8 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
   // A block's post-mix runs with the mixer that follows it (mixAfterBlock),
   // unless PLE (which reads the streams itself) or the head comes next.
   const std::vector<Qwen4Layer> &layers = model_.layers();
+  // Whether the last layer keeps only the pass's last row, at row 0 then.
+  const bool lastAlone = !oneToken && endsInLastRow(T, logitsFrom);
   bool mixed = false; // the layer's first mixer ran with the post-mix before it
   for (size_t il = 0; il < layers.size(); ++il) {
     const Qwen4Layer &L = layers[il];
@@ -1500,6 +1564,10 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
     }
     if (drafter_ && tapOf_[il] >= 0)
       dflashTap(tapOf_[il], T);
+    if (lastAlone && il + 1 == layers.size()) {
+      lastRow(L, slot_[il], T, logitsFrom < T);
+      break;
+    }
     if (L.recurrent)
       gatedDeltaRule(L, slot_[il], T);
     else
@@ -1522,15 +1590,19 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
   // The final mixer is the output norm; only the rows asked for go on, as
   // many at a time as logits_ holds. The MTP block reads every row's streams.
   if (logitsFrom < T || (draft_ > 0 && !drafter_))
-    streamsToFloat(T);
-  for (int64_t r = logitsFrom; r < T; r += logitRows_) {
-    const int64_t n = std::min(logitRows_, T - r);
+    streamsToFloat(lastAlone ? 1 : T);
+  // The rows the head reads: the last one is at row 0 where it went on
+  // alone.
+  const int64_t headFrom = lastAlone ? 0 : logitsFrom;
+  const int64_t headEnd = lastAlone ? T - logitsFrom : T;
+  for (int64_t r = headFrom; r < headEnd; r += logitRows_) {
+    const int64_t n = std::min(logitRows_, headEnd - r);
     hcMix(res_ + r * hcE, model_.headNorm, model_.headDown, model_.headUp, cur_,
           nullptr, n);
     // A step's pick, or those of a pass whose rows the sketch takes at once:
     // cur_ then holds every row's input for settlePassPicks().
     const bool passPicks =
-        top && r == logitsFrom && n == T - logitsFrom && n <= pickMany_;
+        top && r == headFrom && n == headEnd - headFrom && n <= pickMany_;
     if (pickSigns_ && (pick || passPicks)) {
       HIPEP_PROFILE("head.pick");
       const int64_t V = hp_.nVocab;
@@ -1554,9 +1626,9 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
                             &picked_->token, nullptr));
     if (top)
       HIPEP_HIP(draft::pick(stream_, logits_, n, hp_.nVocab, nullptr,
-                            top + (r - logitsFrom), nullptr));
+                            top + (r - headFrom), nullptr));
     if (logitsHost)
-      HIPEP_HIP(hipMemcpyAsync(logitsHost + (r - logitsFrom) * hp_.nVocab,
+      HIPEP_HIP(hipMemcpyAsync(logitsHost + (r - headFrom) * hp_.nVocab,
                                logits_, n * hp_.nVocab * sizeof(float),
                                hipMemcpyDeviceToHost, stream_));
   }
