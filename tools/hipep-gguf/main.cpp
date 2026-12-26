@@ -14,13 +14,20 @@
 //
 // `bench` prefills made-up token ids, or the first -p ids of --prompt (a text
 // file of decimal ids, as `llama-tokenize --ids` prints).
+// A step without drafts leaves its pick, the token of its largest logit, made
+// with a sketch of the output head (--pick-exact: by a pass over the head,
+// as are then the picks of a drafted round's pass and a DFlash2 drafter's
+// candidates); with --logits it copies its logits to the host instead, which
+// picks.
 // --draft N decodes in rounds of up to N tokens drafted by the model's MTP
 // block (--draft-p: the least chance of being kept a draft is run at;
+// --draft-more, --draft-more-step: the least such chance it drafts on after;
 // --draft-exact: drafts picked by the output head itself, not its sketch),
 // or, with --drafter, by that DFlash2 drafter, a block of drafts a pass
 // (--draft-p: the least confidence of its selector a draft is run at).
-// `bench --check` also decodes without drafts and reports where the two
-// sequences part and how far apart the states they leave are.
+// `bench --check` also decodes a token at a time from each step's logits and
+// reports where the two sequences part and, with drafts, how far apart the
+// states they leave are.
 // `kld` reads the log-probabilities llama-perplexity wrote with
 // --kl-divergence-base and compares this runtime's against them, as
 // llama-perplexity --kl-divergence does.
@@ -93,7 +100,7 @@ void usage() {
       "  hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b "
       "512]\n"
       "  hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-c 4096]\n"
-      "                      [--prompt ids.txt] [--draft 7 [--check]]\n"
+      "                      [--prompt ids.txt] [--draft 7] [--check]\n"
       "  hipep-gguf generate -m model.gguf --tokens 1,2,3 [-n 32] [-c 4096]\n"
       "                      [--draft 7]\n"
       "drafted decoding:\n"
@@ -103,9 +110,18 @@ void usage() {
       "  --draft-p P      least confidence a draft is run at: the MTP\n"
       "                   block's chance that it and the drafts before it\n"
       "                   are kept, a DFlash2 selector's of the draft alone\n"
+      "  --draft-more P   the MTP block drafts on after a draft at least\n"
+      "                   this likely kept (--draft-p's P unless given)\n"
+      "  --draft-more-step S  and S more for each row of the pass past\n"
+      "                   four (0 with --draft-p, unless given)\n"
       "  --draft-exact    MTP drafts picked by the output head, not its "
       "sketch\n"
-      "  --check          bench: compare with decoding without drafts\n");
+      "  --check          bench: compare with decoding a token at a time from\n"
+      "                   each step's logits\n"
+      "a step without drafts:\n"
+      "  --pick-exact     its pick by a pass over the output head, not the\n"
+      "                   head's sketch\n"
+      "  --logits         its logits copied to the host, which picks\n");
 }
 
 double seconds(std::chrono::steady_clock::time_point since) {
@@ -140,11 +156,43 @@ EngineOptions engineOptions(const Args &a, const Dflash2Model *drafter,
   o.draft = std::min(a.getInt("draft", drafter ? Qwen4Engine::kMaxDraft : 0),
                      Qwen4Engine::kMaxDraft);
   o.draftMinProb = a.getFloat("draft-p", o.draftMinProb);
+  o.draftMoreProb = a.getFloat("draft-more", o.draftMoreProb);
+  o.draftMoreStep = a.getFloat("draft-more-step", o.draftMoreStep);
   o.draftScreen = !a.options.count("draft-exact");
+  o.headSketch = !a.options.count("pick-exact");
   // A round's pass runs up to draft tokens past the ones it keeps.
   o.context = std::max(a.getInt("c", 4096), minContext + 2 * (o.draft + 1));
   o.maxBatch = a.getInt("b", 512);
   return o;
+}
+
+void printHeadStats(const HeadStats &s) {
+  if (s.picks == 0)
+    return;
+  std::fprintf(stderr,
+               "picks: %lld steps, %.1f tokens scored a step, %lld by a pass "
+               "over the head\n",
+               (long long)s.picks,
+               static_cast<double>(s.candidates) / static_cast<double>(s.picks),
+               (long long)s.whole);
+  if (s.draftRows > 0)
+    std::fprintf(stderr,
+                 "drafter: %lld rows, %.1f tokens scored a row, %lld by a "
+                 "pass over the head\n",
+                 (long long)s.draftRows,
+                 static_cast<double>(s.draftCandidates) /
+                     static_cast<double>(s.draftRows),
+                 (long long)s.draftWhole);
+}
+
+// A step without drafts: the engine's pick, or, with --logits, the host's
+// from the step's logits.
+int32_t step(Qwen4Engine &engine, int32_t token, bool wholeLogits,
+             std::vector<float> &logits) {
+  if (!wholeLogits)
+    return engine.greedy(token);
+  engine.decode(&token, 1, 0, logits);
+  return argmax(logits.data(), static_cast<int64_t>(logits.size()));
 }
 
 void printDraftStats(const DraftStats &s, int64_t tokens) {
@@ -359,14 +407,13 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
       prompt[i] = static_cast<int32_t>(
           (i * 7919 + 13) % (model.hparams().nVocab - 1000) + 100);
   }
+  const bool wholeLogits = a.options.count("logits") > 0;
   std::vector<float> logits;
   // Warm-up: one prefill and a few steps.
   engine.decode(prompt.data(), p, p - 1, logits);
   int32_t tok = argmax(logits.data(), model.hparams().nVocab);
-  for (int i = 0; i < 4; ++i) {
-    engine.decode(&tok, 1, 0, logits);
-    tok = argmax(logits.data(), model.hparams().nVocab);
-  }
+  for (int i = 0; i < 4; ++i)
+    tok = step(engine, tok, wholeLogits || o.draft > 0, logits);
   const char *profile = std::getenv("HIPEP_GGUF_PROFILE");
   if (profile && std::strcmp(profile, "0") != 0) {
     engine.printProfile(); // drops the warm-up's totals
@@ -377,12 +424,10 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
     tok = argmax(logits.data(), model.hparams().nVocab);
     std::vector<int32_t> round;
     for (int64_t i = 0; i < n;) {
-      if (o.draft > 0) {
+      if (o.draft > 0)
         engine.generate(tok, round);
-      } else {
-        engine.decode(&tok, 1, 0, logits);
-        round.assign(1, argmax(logits.data(), model.hparams().nVocab));
-      }
+      else
+        round.assign(1, step(engine, tok, wholeLogits, logits));
       tok = round.back();
       i += static_cast<int64_t>(round.size());
     }
@@ -392,12 +437,13 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
       printDraftStats(engine.draftStats(), n);
     return 0;
   }
-  // With drafts: the sequence a token at a time first, which the drafted one
-  // must equal, and each token's runner-up, to tell a close call from a
-  // wrong pick should they part.
+  // --check: the sequence a token at a time from each step's logits first,
+  // which the drafted one, or the steps' own picks, must equal, and each
+  // token's runner-up, to tell a close call from a wrong pick should they
+  // part.
   std::vector<int32_t> plain, second;
   std::vector<float> lead;
-  const bool check = o.draft > 0 && a.options.count("check");
+  const bool check = a.options.count("check") && (o.draft > 0 || !wholeLogits);
   if (check) {
     engine.reset();
     engine.decode(prompt.data(), p, p - 1, logits);
@@ -415,6 +461,7 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
   std::vector<double> pp, tg;
   std::vector<int32_t> drafted, round;
   DraftStats before = engine.draftStats();
+  const HeadStats headBefore = engine.headStats();
   int64_t draftedTokens = 0;
   for (int64_t r = 0; r < reps; ++r) {
     engine.reset();
@@ -434,9 +481,10 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
       draftedTokens += static_cast<int64_t>(drafted.size());
       continue;
     }
+    drafted.clear();
     for (int64_t i = 0; i < n; ++i) {
-      engine.decode(&tok, 1, 0, logits);
-      tok = argmax(logits.data(), model.hparams().nVocab);
+      tok = step(engine, tok, wholeLogits, logits);
+      drafted.push_back(tok);
     }
     tg.push_back(n / seconds(start));
   }
@@ -462,18 +510,30 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
     s.accepted -= before.accepted;
     printDraftStats(s, draftedTokens);
   }
+  if (o.draft > 0 || !wholeLogits) {
+    HeadStats s = engine.headStats();
+    s.picks -= headBefore.picks;
+    s.candidates -= headBefore.candidates;
+    s.whole -= headBefore.whole;
+    s.draftRows -= headBefore.draftRows;
+    s.draftCandidates -= headBefore.draftCandidates;
+    s.draftWhole -= headBefore.draftWhole;
+    printHeadStats(s);
+  }
   if (check) {
     int64_t same = 0;
     while (same < n && drafted[same] == plain[same])
       ++same;
-    std::printf("the first %lld of %lld tokens are those decoded without "
-                "drafts\n",
-                (long long)same, (long long)n);
+    const char *reference =
+        o.draft > 0 ? "decoded without drafts" : "picked from their logits";
+    std::printf("the first %lld of %lld tokens are those %s\n", (long long)same,
+                (long long)n, reference);
     if (same < n)
-      std::printf("token %lld is %d, and without drafts %d, ahead of %d by "
-                  "%.4f\n",
-                  (long long)same, drafted[same], plain[same], second[same],
-                  lead[same]);
+      std::printf("token %lld is %d, and %s %d, ahead of %d by %.4f\n",
+                  (long long)same, drafted[same], reference, plain[same],
+                  second[same], lead[same]);
+    if (o.draft == 0)
+      return 0;
     // The state the rounds left, against the one the same tokens leave a
     // token at a time: the distributions of the token after them.
     const int64_t V = model.hparams().nVocab;
@@ -507,6 +567,7 @@ int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
   const int64_t n = a.getInt("n", 32);
   const EngineOptions o = engineOptions(a, drafter, prompt.size() + n + 1);
   Qwen4Engine engine(model, o);
+  const bool wholeLogits = a.options.count("logits") > 0;
   std::vector<float> logits;
   auto start = std::chrono::steady_clock::now();
   engine.decode(prompt.data(), prompt.size(), prompt.size() - 1, logits);
@@ -517,12 +578,10 @@ int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
   std::vector<int32_t> round;
   bool ended = tok == model.hparams().eos;
   while (!ended && static_cast<int64_t>(out.size()) < n) {
-    if (o.draft > 0) {
+    if (o.draft > 0)
       engine.generate(tok, round);
-    } else {
-      engine.decode(&tok, 1, 0, logits);
-      round.assign(1, argmax(logits.data(), model.hparams().nVocab));
-    }
+    else
+      round.assign(1, step(engine, tok, wholeLogits, logits));
     // A round may run past the end of the text: what follows it is dropped.
     for (int32_t t : round) {
       out.push_back(t);
@@ -543,6 +602,8 @@ int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
       out.size() > 1 ? (out.size() - 1) / decode : 0.0);
   if (o.draft > 0)
     printDraftStats(engine.draftStats(), static_cast<int64_t>(out.size()) - 1);
+  else
+    printHeadStats(engine.headStats());
   return 0;
 }
 

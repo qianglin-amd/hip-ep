@@ -21,6 +21,7 @@
 #include "Dflash2.h"
 #include "HipCheck.h"
 #include "Kernels.h"
+#include "Step.h"
 
 #include "hip/kquant_abi.h"
 #include "hip_custom_kernels.h"
@@ -290,22 +291,18 @@ void Qwen4Engine::dflashDraft(int32_t token) {
                                    floats(L.ffnConvBase) + K * E, dfX_, dfX_, B,
                                    E, d.convGroup, K));
   }
-  // The rows after the first are the drafts': the model's head over them,
-  // then the selector's walk over each row's best.
-  const int64_t k = d.selectorTopK;
-  {
-    HIPEP_PROFILE("head.output");
-    HIPEP_HIP(kernels::rmsNormRows(stream_, dfX_ + E, E,
-                                   floats(drafter_->outputNorm), 1, dfH_, E, S,
-                                   E, d.rmsEps));
-    ops_->matmul(dfH_, model_.output, logits_, S);
-  }
-  {
-    HIPEP_PROFILE("head.top");
-    HIPEP_HIP(dflash2::topK(stream_, logits_, dfRunMax_, S, hp_.nVocab, k,
-                            dfCand_, dfUnary_));
-  }
-  {
+  // The rows after the first are the drafts': each row's best logits of the
+  // model's head, then the selector's walk over them. The head's sketch
+  // leaves the few tokens that could be among a row's best, which their own
+  // rows of the head then score as its product does; without one, or for a
+  // block with a row that leaves more tokens than are scored, the head's
+  // product over the rows finds them.
+  const int64_t k = d.selectorTopK, V = hp_.nVocab;
+  const bool sketch = pickSigns_ && S <= pickMany_ && k <= head::boundBlocks(V);
+  HIPEP_HIP(kernels::rmsNormRows(stream_, dfX_ + E, E,
+                                 floats(drafter_->outputNorm), 1, dfH_, E, S, E,
+                                 d.rmsEps));
+  auto walk = [&](bool counts) {
     HIPEP_PROFILE("selector");
     ops_->matmul(dfH_, drafter_->selectorHidden, dfSel_, S);
     HIPEP_HIP(dflash2::selectorWalk(stream_, dfBlock_, dfCand_, dfUnary_,
@@ -316,7 +313,46 @@ void Qwen4Engine::dflashDraft(int32_t token) {
                              hipMemcpyDeviceToHost, stream_));
     HIPEP_HIP(hipMemcpyAsync(stageDfConf_, dfConf_, S * sizeof(float),
                              hipMemcpyDeviceToHost, stream_));
+    if (counts)
+      HIPEP_HIP(hipMemcpyAsync(stagePickCount_, pickCount_, S * sizeof(int32_t),
+                               hipMemcpyDeviceToHost, stream_));
     HIPEP_HIP(hipStreamSynchronize(stream_));
+  };
+  bool whole = !sketch;
+  if (sketch) {
+    {
+      HIPEP_PROFILE("head.pick");
+      HIPEP_HIP(head::screen(stream_, dfH_, pickSigns_, pickHalves_, pickRows_,
+                             pickInput_, pickFloats_, pickLower_, pickUpper_,
+                             pickBest_, pickCandidates_, pickCount_, V, E, S, k,
+                             head::kDraftSigma));
+      HIPEP_HIP(step::rows(stream_, dfH_, model_.output.data,
+                           model_.output.type, pickCandidates_, pickCount_,
+                           pickLogits_, head::kCandidates, E, S));
+      HIPEP_HIP(head::top(stream_, pickLogits_, pickCandidates_, pickCount_, S,
+                          k, dfCand_, dfUnary_));
+    }
+    walk(/*counts=*/true);
+    headStats_.draftRows += S;
+    for (int64_t i = 0; i < S; ++i) {
+      whole = whole || stagePickCount_[i] > head::kCandidates;
+      headStats_.draftCandidates +=
+          std::min<int64_t>(stagePickCount_[i], head::kCandidates);
+    }
+    if (whole)
+      headStats_.draftWhole += S;
+  }
+  if (whole) {
+    {
+      HIPEP_PROFILE("head.output");
+      ops_->matmul(dfH_, model_.output, logits_, S);
+    }
+    {
+      HIPEP_PROFILE("head.top");
+      HIPEP_HIP(dflash2::topK(stream_, logits_, dfRunMax_, S, V, k, dfCand_,
+                              dfUnary_));
+    }
+    walk(/*counts=*/false);
   }
   profilePrefix_ = nullptr;
 

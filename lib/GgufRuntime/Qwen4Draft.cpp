@@ -25,6 +25,7 @@
 #include "Draft.h"
 #include "HipCheck.h"
 #include "Kernels.h"
+#include "Step.h"
 
 #include "hip_custom_kernels.h"
 
@@ -45,11 +46,17 @@ void Qwen4Engine::setUpDrafts() {
   specConv_ = alloc<float>(recurrent * specRows_ * convChannels);
   specDecay_ = alloc<float>(recurrent * specRows_ * Hv);
   specBeta_ = alloc<float>(recurrent * specRows_ * Hv);
-  for (int64_t i = 0; i < recurrent; ++i)
+  for (int64_t i = 0; i < recurrent; ++i) {
     ssmAlt_.push_back(alloc<float>(Hv * Ds * Ds));
+    if (!ruleLog_.empty())
+      ruleLogAlt_.push_back(allocRuleLog());
+  }
   if (hp_.pleLayer >= 0)
     specPleIn_ = alloc<float>(specRows_ * hcE);
   carry_ = alloc<float>(hcE);
+  // A pass's picks are made with the output head's sketch, as a step's are.
+  if (!pickSetUp_)
+    setUpPick();
   specTop_ = alloc<int32_t>(specRows_);
   stageTop_ = allocPinned<int32_t>(specRows_);
   if (drafter_) {
@@ -81,13 +88,26 @@ void Qwen4Engine::setUpDrafts() {
 }
 
 void Qwen4Engine::speculate(const int32_t *tokens, int64_t T) {
+  prepareRules(T);
+  specCut_ = logsRules(T) ? std::min(T, step::kLogTerms - ruleHeld_) : -1;
   stage(tokens, T);
   spec_ = true;
+  passSketched_ = false;
   run(T, 0, /*oneToken=*/T == 1, nullptr, specTop_);
   spec_ = false;
-  HIPEP_HIP(hipMemcpyAsync(stageTop_, specTop_, T * sizeof(int32_t),
+  if (passSketched_)
+    HIPEP_HIP(hipMemcpyAsync(stagePassPicks_, passPicks_,
+                             T * sizeof(head::Pick), hipMemcpyDeviceToHost,
+                             stream_));
+  else
+    HIPEP_HIP(hipMemcpyAsync(stageTop_, specTop_, T * sizeof(int32_t),
+                             hipMemcpyDeviceToHost, stream_));
+  HIPEP_HIP(hipMemcpyAsync(stagePicked_ + 1, picked_ + 1, sizeof(int32_t),
                            hipMemcpyDeviceToHost, stream_));
   HIPEP_HIP(hipStreamSynchronize(stream_));
+  checkWaits();
+  if (passSketched_)
+    settlePassPicks(T, specTop_, stageTop_);
   specPending_ = T;
 }
 
@@ -101,7 +121,17 @@ void Qwen4Engine::commit(int64_t rows) {
                                     hp_.ssmConv - 1, convChannels, specRows_,
                                     rows));
     const std::vector<Qwen4Layer> &layers = model_.layers();
-    if (rows == specPending_) {
+    if (specCut_ >= 0) {
+      // The rows kept are terms the logs hold; past a fold, the states it
+      // left and the logs after it.
+      if (rows > specCut_) {
+        ssmState_.swap(ssmAlt_);
+        ruleLog_.swap(ruleLogAlt_);
+        ruleHeld_ = rows - specCut_;
+      } else {
+        ruleHeld_ += rows;
+      }
+    } else if (rows == specPending_) {
       // Every row kept: the states the pass's rule left are the sequence's.
       ssmState_.swap(ssmAlt_);
     } else {
@@ -275,6 +305,13 @@ void Qwen4Engine::draftAfter(const int32_t *tokens, int64_t R,
       break;
     drafts_.push_back(stageDraftTok_[i]);
     if (i + 1 == steps)
+      break;
+    // One more draft would make the pass one of i + 3 rows.
+    const float more =
+        options_.draftMoreProb +
+        options_.draftMoreStep *
+            static_cast<float>(std::max<int64_t>(0, i + 3 - kCheapRows));
+    if (!(kept >= more))
       break;
     // A draft's row reads the streams the block left for the row before it.
     mtpRows(draftTok_ + i, res_, nullptr, nullptr, 1, pos + R + i,

@@ -65,9 +65,31 @@ hipError_t hcPostMix(hipStream_t s, float *res, const float *block,
 
 // hcPostMix, then the next mixer's grouped RMSNorm of the new streams into
 // xn [T, hc, E] (gain row s of gamma [hc, E] for stream s), in one pass.
+// Without `block` (where hcSteps() holds) it is the norm alone, and res is
+// read only.
 hipError_t hcPostMixNorm(hipStream_t s, float *res, const float *block,
                          const float *injw, const float *gamma, float *xn,
                          int64_t T, int64_t hc, int64_t E, float eps);
+
+// One row's post-mix and mixer in one launch, for Q8_0 products down
+// [N, K = hc * E] and up [hc * E, lowRank]: res [hc, E] += block [E] *
+// injwOld [hc] (not without `block`), its norm, hcDownQ8_0 into lo and
+// injwNew (which is not injwOld), and hcUpMixQ8_0 into out [E]. The row is,
+// to the bit, the row hcPostMixNorm and those two make.
+//
+// The up product's blocks fetch their weights while the down product's run,
+// and wait for them: `done` counts the blocks that have finished, and holds
+// `base` when the launch starts (it adds hcStepCount(N)). scales [hc] passes
+// the streams' norms between them. A block that waits in vain sets *late,
+// and the row is then not to be used.
+bool hcSteps(int64_t N, int64_t K, int64_t lowRank, int64_t hc, int64_t E);
+int64_t hcStepCount(int64_t N);
+hipError_t hcStep(hipStream_t s, float *res, const float *block,
+                  const float *injwOld, const float *gamma, const void *down,
+                  const void *up, float *lo, float *injwNew, float *scales,
+                  float *out, int32_t *done, int64_t base, int32_t *late,
+                  int64_t N, int64_t K, int64_t lowRank, int64_t hc, int64_t E,
+                  float eps);
 
 // out [M, N] = act [M, K] * w^T for a dense weight w [N, K] of GGML type
 // F32, F16 or BF16.

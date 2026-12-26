@@ -35,20 +35,31 @@ hipep-gguf generate -m model.gguf --tokens 760,6722,314 [-n 32] [-c 4096]
                     [--draft 7 | --drafter drafter.gguf]
 hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-b N] [--prompt ids.txt]
                     [--draft 7 | --drafter drafter.gguf] [--check]
+                    [--pick-exact | --logits]
 hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]
 ```
 
 `--draft N` decodes with the model's multi-token prediction block, up to N
 drafted tokens a round, at most 7 (see
 [Drafted generation](#drafted-generation)); `--draft-p P` sets the confidence
-a draft is run at and `--draft-exact` picks drafts with the output head
-itself. `--drafter F` takes the drafts from a DFlash2 drafter instead, a
+a draft is run at, `--draft-more P` and `--draft-more-step S` the confidence
+the block drafts on after, and `--draft-exact` picks drafts with the output
+head itself. `--drafter F` takes the drafts from a DFlash2 drafter instead, a
 GGUF file of its own (see
 [Drafts from a DFlash2 drafter](#drafts-from-a-dflash2-drafter)); `--draft`
 then defaults to 7. `bench --check` also decodes the same tokens without
 drafts: the drafted sequence must be that one, and the distribution after it
 the same. It reports where they part if they do, and by how much the
 undrafted pick led there.
+
+Without drafts `bench` and `generate` decode by `Qwen4Engine::greedy()`,
+whose step leaves its pick and reads no logits back; the pick is made through
+a sketch of the output head (see
+[The few rows of a step](#the-few-rows-of-a-step)). `--pick-exact` makes it,
+a round's picks and a DFlash2 drafter's candidates by a pass over the head
+instead, and `--logits` copies a step's logits to the host, which picks.
+`bench --check` then compares the steps' picks with those made from their
+logits.
 
 A split model is opened by its first shard; the others are found by name.
 `kld` reads the log-probabilities `llama-perplexity --kl-divergence-base`
@@ -82,12 +93,16 @@ a few percent more in total, and is the one to decide by.
 | `GgufFile` | GGUF metadata and tensor table over every shard, memory-mapped |
 | `Qwen4Model` | hyperparameters; each shard's data section uploaded as one allocation, tensors views of it |
 | `Qwen4Engine` | one sequence: its caches and the forward pass over micro-batches |
-| `Ops` | products by a weight: packed blocks by the K-quant kernels (MMVQ for up to 8 rows, MMQ for more), dense F32/F16/BF16 by the runtime's own GEMV or tiled kernel |
+| `Ops` | products by a weight: up to 8 rows by `Step` where it reads the weight; packed blocks by the K-quant kernels (MMVQ for up to 8 rows, MMQ for more), dense F32/F16/BF16 by the runtime's own GEMV or tiled kernel |
 | `Kernels` | the runtime's own kernels (`Kernels.h` lists them) |
 | `Moe` | the routed experts of many tokens, grouped by expert (`Moe.h`) |
 | `Dense` | products of many tokens by a dense weight and the hyper-connection mixer built on them (`Dense.h`) |
 | `WmmaProduct.h` | the device code `Moe` and `Dense` share: a block of rows staged through shared memory against weight rows dequantized in registers |
 | `Qsa` | sparse attention: pooled keys, scores, selection and the attention kernel (`Qsa.h`) |
+| `Step`, `StepWeights.h` | products of the few rows of a one-token step or a round's pass by a dense weight read in place (`Step.h`) |
+| `StepMoe`, `StepQuants.h` | the routed experts of those rows, and a one-token layer's feed-forward as one launch (`StepMoe.h`) |
+| `StepGdn` | their gated delta rule over a state that is read and not written (`StepGdn.h`) |
+| `HeadPick` | the token of a row's largest logit, or the tokens of its largest few, through a sketch of the output head (`HeadPick.h`) |
 | `Qwen4Draft.cpp`, `Draft` | drafted generation: the MTP block's passes, the speculative pass and its commit, and their kernels (`Draft.h`) |
 | `Dflash2Model`, `Qwen4Dflash2.cpp`, `Dflash2` | a DFlash2 drafter: its file, its pass over a block of drafts, and that pass's kernels (`Dflash2.h`) |
 
@@ -115,9 +130,8 @@ in pinned memory and copied into device memory ahead of the work. Every
 position-dependent kernel reads the position from there, and one-token
 attention reads the cache's whole window, bounded on the device by the row it
 wrote; so the one-token step is captured once as a HIP graph and replayed at
-every position. A few tokens' hyper-connection products read their Q8_0
-weights in place with their epilogues fused, and the activation the
-projections of a token mixer share is quantized to Q8_1 once.
+every position. A step, and a pass of up to eight rows, run on kernels of
+their own (see [The few rows of a step](#the-few-rows-of-a-step)).
 
 Full attention follows Qwen4's sparse selection (QSA, `Qsa.h`): the raw
 indexer keys and the pooled keys of complete pools are kept per layer, each
@@ -236,6 +250,70 @@ The union of a pair's selections is about a quarter larger than one
 selection on text. More tokens a workgroup would share more loads but
 multiply every token by a larger union; a pair is where the two balance.
 
+## The few rows of a step
+
+A one-token step computes next to nothing with a weight it reads: what it
+takes is what the weights' bytes take to arrive from memory, and a pass of
+up to `step::kRows` (8) rows, which a drafted round runs, is the same step
+with a few more products per byte. The kernels of many tokens are built the other
+way - activations staged and quantized, weights dequantized against them -
+and pay for that in launches, copies and bytes. The steps' kernels read
+every weight once, in place, F32 rows against it as they are:
+
+- **Dense products** (`Step`). A thread holds 32 values of one weight row
+  (Q8_0, F16, BF16 or F32), issues their loads together and multiplies every
+  row of the pass with them; a weight row's threads then add their parts in
+  an order that depends on the row's length alone. A row of a pass so has
+  the sums it has alone (see
+  [A round's pass is a pass of steps](#a-rounds-pass-is-a-pass-of-steps)).
+- **Routed experts** (`StepMoe`). A block reads one expert of one token, a
+  thread 64 values of one of its weight rows (Q4_K, Q5_K, Q6_K, IQ4_XS),
+  the blocks of a launch one expert after another: the device delivers one
+  such run of memory faster than several read side by side.
+- **A layer's feed-forward as one launch.** Between two launches nothing is
+  on its way from memory. For one token the router, the route, the shared
+  expert, the experts' two products and the sum are blocks of one launch
+  (`step::block`): a block that reads another stage's output issues the
+  loads of its own weights and then waits for a count of the blocks it
+  depends on, which each such block adds to after its last write. Blocks
+  start in the order of their numbers, a few dozen under way at a time, and
+  every stage's blocks come after those they wait for. Should a device start
+  them otherwise, a wait gives up after a fixed number of turns and sets a
+  flag that the step reads back with its pick: `forward()` then throws
+  (`checkWaits`). The mixer before a block is one launch in the same way
+  (`kernels::hcStep`: post-mix, norm, both low-rank products and the mix).
+- **The delta rule over a logged state** (`StepGdn`). The rule's state is
+  megabytes a layer, all of which a token's rule reads and, as the recurrence
+  is written, stores again. A token changes it by one product of two
+  vectors, so the state stays as it was at its base and a log holds the
+  terms since: a token's rule reads the base's products with its key and
+  query, as the recurrence does, plus a few numbers per logged term, and
+  stores one float a row. `step::gdnFold` makes a new base once in
+  `step::kLogTerms` (16) tokens. The convolution, the norms, the gates and
+  the output's gated norm are part of the same launch. Micro-batches of more
+  rows fold the log first and run the chunked kernel on the state.
+- **A pick without the head** (`HeadPick`). The output head is a quarter of
+  what a step reads, and a greedy step wants one number of it. At the first
+  pick a sketch of a Q8_0 head is made, two bits a weight, of the head in a
+  rotated basis (fixed signs, then a Walsh-Hadamard transform: a logit is the
+  same there, and no value of a row or of the input outweighs the others).
+  A step's input, rotated the same way, becomes a sign and four magnitude
+  bits a value, and a token's logit is estimated by population counts. What
+  the bits leave out of a logit is a sum of thousands of small terms of
+  either sign, with a deviation the sketch holds per token: a token is kept
+  when its logit could be the largest within `head::kSigma` (6) deviations
+  either way, the tokens kept are scored against their own rows of the head
+  exactly as the head's product scores them (`step::rows`), and the largest
+  of those is the pick - the head's own pick unless two tokens' estimates
+  are both off by six deviations against each other. Typically ten to a few
+  hundred tokens are scored. Where more than `head::kCandidates` (8192) are
+  kept, or none (logits that are not numbers), the step takes the pass over
+  the head after all. `HeadStats` counts both.
+
+`decode()` with logits asked for reads the head whole; `greedy()` is the
+step above. `bench --check` without drafts verifies the picks against the
+logits' own.
+
 ## Drafted generation
 
 A pass reads every dense weight once however many tokens it runs, so a pass
@@ -270,13 +348,19 @@ A round:
    positions, which a later pass overwrites before anything reads them, and
    the recurrent state - the convolution windows of the delta rule and of
    PLE, and the rule's states - is left as it was, with the pass's inputs to
-   it kept aside. The head's picks are made on the device; no logits are
-   read back.
+   it kept aside. The rows' picks are made on the device, through the
+   sketch of the output head that a step's pick is made through
+   (`HeadPick`): the sketch is read once for all the rows of the pass, each
+   row's few candidates are scored exactly, and no logits are read back. A
+   pass with a row whose pick the sketch cannot make takes the head's
+   product over its rows after all.
 3. **Commit.** The drafts that equal the picks of the rows before them are
    kept, with the model's own token after the last of them. The windows
-   advance by the rows kept; the rule's states are the ones the pass left
-   when every row is kept (the two sets swap), and the rule is run again over
-   the kept rows otherwise.
+   advance by the rows kept. The rule's terms of the rows kept are the
+   log's (`StepGdn`): a pass appends its rows' terms uncounted, and the
+   commit counts as many as it keeps. A pass that fills the log folds it
+   into a second set of states and logs on into a second log, which become
+   the sequence's when a row past the fold is kept.
 
 Two things keep a draft cheap beside the pass it saves:
 
@@ -294,12 +378,19 @@ Two things keep a draft cheap beside the pass it saves:
   thrown away, and it costs the rows after it as well. A round's drafts end
   where the product of their probabilities falls below
   `EngineOptions::draftMinProb`: the chance that the model keeps a draft and
-  every one before it.
+  every one before it. A draft also costs a row of the MTP block before its
+  probability is known, and a row of the pass costs more the more rows the
+  pass has: past four its dense products take longer than their weights'
+  bytes do to arrive. So the block drafts on only after a draft that is at
+  least `draftMoreProb` likely kept, plus `draftMoreStep` for each row the
+  pass would then have past `kCheapRows` (0.5 and 0.1: the seventh draft
+  follows a sixth that is 0.9 likely kept). A gate given alone (`--draft-p`)
+  is both bars, with no step.
 
-Up to eight rows a pass stays on the kernels of few tokens (MMVQ products,
-per-route experts); past that it takes the paths of many tokens, whose fixed
-cost is for micro-batches to repay. A round therefore drafts at most seven
-tokens (`kMaxDraft`).
+Up to eight rows a pass stays on the kernels of a step
+([The few rows of a step](#the-few-rows-of-a-step)); past that it takes the
+paths of many tokens, whose fixed cost is for micro-batches to repay. A
+round therefore drafts at most seven tokens (`kMaxDraft`).
 
 What drafting gains follows the text: the tokens a round keeps are as many
 as the MTP block gets right in a row, about two a round on text it finds
@@ -337,9 +428,20 @@ drafts are picked through the model's output head.
   rows up to its own. The block's keys and values go to the cache rows after
   the sequence's, which the rows of the tokens that take those positions
   overwrite before another block reads them.
-- **Selector.** The output head gives each draft row its 16 best tokens
-  (`dflash2::topK`: they are in the 16 runs of 16 consecutive tokens whose
-  largest logits are greatest, so the logits are read once). The drafts
+- **Selector.** The output head gives each draft row its 16 best tokens.
+  With a sketch of the head (`HeadPick`) it is not read for them: the
+  sketch, read once for the block's rows, leaves each row the tokens whose
+  logit could reach a lower bound that 16 tokens reach, their own rows of
+  the head score them exactly, and the best 16 of those are taken in the
+  head's order (`head::top`). The bounds here are `head::kDraftSigma` (2)
+  deviations from the estimates, not the six of a pick: a draft is a guess
+  that the pass checks, a token among a row's best is then left out once in
+  tens of thousands of rows, and a couple of thousand tokens a row are
+  scored where six deviations would leave most of the vocabulary. A block
+  with a row that leaves more than are scored, or a head without a sketch,
+  takes the head's product over the rows and `dflash2::topK` (the best 16
+  are in the 16 runs of 16 consecutive tokens whose largest logits are
+  greatest, so the logits are read once). The drafts
   are then picked in order, each among its row's candidates by the head's
   logit plus a low-rank score of the candidate against the token picked
   before it (`dflash2::selectorWalk`); the confidence of a draft is its
@@ -349,8 +451,8 @@ drafts are picked through the model's output head.
   probability of that draft alone, as the drafter's selector is trained to
   give it; the product over the drafts so far gates no better.
 
-A drafter's pass reads its own weights and the output head once a round, for
-up to seven drafts, where the MTP block reads itself and a sketch of the
+A drafter's pass reads its own weights and the head's sketch once a round,
+for up to seven drafts, where the MTP block reads itself and a sketch of the
 head once a draft. It costs more than a round's MTP drafts when few of them
 are kept and less when many are: it gains on text it drafts well and loses
 to the MTP block, or to decoding without drafts, on text it does not. The
@@ -370,17 +472,25 @@ speeds of two runs are then measured on different work.
 A pass of at most `kStepRows` (8) tokens therefore computes each of them bit
 for bit as its step would, not merely closely:
 
-- **Products.** The K-quant products of up to eight rows (MMVQ), the fused
-  mixer products (`kHcFusedRows`) and the recurrent delta rule take each row
-  by itself, in the order a single row is taken.
-- **Block sums.** A Q8_1 activation of one row holds each block's sum as an
-  integer, one of several rows as the binary16 `d * sum(q)`, and the Q4_K and
-  Q5_K products read it for their minimum term. A few tokens' routed gate
-  and up products take activations with integer sums
-  (`hip_quantize_q8_1_integer_sums`,
-  `hip_kquant_mul_mat_id_swiglu_q8_1_integer_sums`). The down projection's
-  activations are a token's routes, several on either path, so their sums
-  are binary16 on both.
+- **Products.** The steps' kernels (`Step`, `StepMoe`, the fused mixer
+  products of `kHcFusedRows`) take each row of a pass by itself: a thread's
+  chain of sums over its values, and the order in which a weight row's
+  threads are added, are those of a single row. The one-launch forms of a
+  step (`step::block`, `kernels::hcStep`) are built from the same device
+  functions as the launches a pass runs.
+- **The delta rule.** A pass's rows go through the logged rule one after
+  another, each reading the terms of the rows before it as a step reads
+  them, and a fold falls on the same token in a pass as in steps: a pass
+  that reaches it is cut there.
+- **Picks.** A row's candidates are scored by `step::rows`, which leaves
+  for a token the value the head's product leaves, so a pick through the
+  sketch is the pick from the row's logits.
+- **Weights of other types.** A dense weight the steps' kernels do not read
+  falls back to the K-quant kernels (MMVQ for up to eight rows), which take
+  each row by itself as well, but whose Q8_1 activation of one row holds
+  each block's sum as an integer and one of several rows as the binary16
+  `d * sum(q)`: a Q4_K or Q5_K product reads it for its minimum term, and a
+  close pick could differ between a step and a pass.
 - **Attention.** Both kernels accumulate in half precision over key tiles
   that go by the tokens they are given together: the dense kernel's tile
   shape and its count of parallel blocks by the query count and the window,
@@ -418,8 +528,12 @@ soon as one token of a pass is not its step's.
   and heads the dense attention kernel takes. Which of the model's layers it
   reads is fixed in `Dflash2Model.cpp`, not read from its file.
 - Drafted generation is greedy only, launches its kernels each step (no HIP
-  graph), and screens the head only when it is Q8_0; other heads are read
-  whole for each draft. Its sequence is the undrafted one bit for bit when
-  only the routed experts are Q4_K or Q5_K: dense weights of those types
-  (attention, the delta rule, the shared expert) would read binary16 block
-  sums in a pass and integer ones in a step, and a close pick could differ.
+  graph), and sketches the head only when it is Q8_0; other heads are read
+  whole for each draft, each pass and each step's pick. Its sequence is the
+  undrafted one bit for bit when the dense weights are of types the steps'
+  kernels read (Q8_0, F16, BF16, F32) and the routed experts Q4_K, Q5_K,
+  Q6_K or IQ4_XS; see
+  [A round's pass is a pass of steps](#a-rounds-pass-is-a-pass-of-steps).
+- The steps' one-launch forms rely on a device starting a launch's blocks
+  in order and a bounded number at a time. They check it (a wait that is
+  not met sets a flag and the step throws) but have no other path.

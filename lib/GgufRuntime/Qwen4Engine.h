@@ -19,13 +19,16 @@
 #define HIPEP_GGUF_QWEN4ENGINE_H
 
 #include "Dflash2Model.h"
+#include "HeadPick.h"
 #include "Ops.h"
 #include "Qwen4Model.h"
+#include "StepGdn.h"
 
 #include <hip/hip_runtime.h>
 
 #include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -49,10 +52,35 @@ struct EngineOptions {
   // pass over a token the model rejects is work thrown away. Negative: 0.4
   // for the MTP block, 0.6 for a DFlash2 drafter.
   float draftMinProb = -1.0f;
+  // The MTP block makes another draft only after one that is at least this
+  // likely kept, plus draftMoreStep for each row the pass then has past
+  // kCheapRows: a draft costs a row of the block whether it is run or not,
+  // and a row of the pass costs more the more rows there are (its dense
+  // products then take longer than their weights' bytes to arrive).
+  // Negative: draftMinProb and no step where that is given, or else 0.5 and
+  // 0.1.
+  float draftMoreProb = -1.0f;
+  float draftMoreStep = -1.0f;
   // The MTP block's drafts are picked among the tokens a sketch of the output
   // head ranks best (draft::screen; a Q8_0 head). false: by the head itself,
   // a read of it a draft.
   bool draftScreen = true;
+  // greedy()'s picks are made with a sketch of the output head (HeadPick.h;
+  // a Q8_0 head). false: by a pass over the head, as decode()'s logits are.
+  bool headSketch = true;
+};
+
+// What greedy()'s picks took.
+struct HeadStats {
+  int64_t picks = 0;      // steps
+  int64_t candidates = 0; // tokens the sketch left to score, over them all
+  int64_t whole = 0;      // picks that took a pass over the head after all
+  // A DFlash2 drafter's rows, whose best few logits the sketch finds: the
+  // rows, the tokens scored for them, and the rows of blocks that took a
+  // pass over the head.
+  int64_t draftRows = 0;
+  int64_t draftCandidates = 0;
+  int64_t draftWhole = 0;
 };
 
 // What generate()'s rounds came to.
@@ -78,6 +106,14 @@ public:
   void decode(const int32_t *tokens, int64_t n, int64_t logitsFrom,
               std::vector<float> &logits);
 
+  // Appends `token` to the sequence, runs it, and returns the token of its
+  // largest logit, the lowest of equals: the one a scan of decode()'s logits
+  // for it finds. With EngineOptions::headSketch the step makes no pass over
+  // the output head (HeadPick.h), unless more tokens than the sketch scores
+  // could be the largest.
+  int32_t greedy(int32_t token);
+  const HeadStats &headStats() const { return headStats_; }
+
   // A round of greedy generation with drafts (EngineOptions::draft). `token`
   // follows the sequence: the caller's pick from the last logits, or the last
   // token the round before returned. It is run together with the tokens the
@@ -90,6 +126,8 @@ public:
   // them is one whose every token is computed as its one-token step would
   // compute it, so a round's picks are the picks of greedy decoding.
   static constexpr int64_t kMaxDraft = 7;
+  // Rows of a pass that cost what their experts' bytes do, and little more.
+  static constexpr int64_t kCheapRows = 4;
   // Attention's key tiles: a cache window of whole tiles takes the grouped
   // kernel, the rest of the last tile masked.
   static constexpr int64_t kKeyTile = 256;
@@ -128,8 +166,13 @@ private:
   // the trunk's of the same names.
   const char *profilePrefix_ = nullptr;
 
+  // A micro-batch. With `pick` (one token) its largest logit's token is left
+  // in stagePicked_ and no logits are copied.
   void forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
-               float *logitsHost);
+               float *logitsHost, bool pick = false);
+  // Before n more tokens are run: throws where they pass the context, and
+  // drops the drafts pending after the sequence.
+  void admit(int64_t n);
   // Appends T tokens to the history and stages what a pass over them reads
   // from the host.
   void stage(const int32_t *tokens, int64_t T);
@@ -139,13 +182,27 @@ private:
   // position but device memory. The logits are copied to logitsHost when it
   // is not null, and are left in logits_ (a step of up to logitRows_ rows)
   // otherwise; `top` (device memory), when not null, gets each row's largest.
+  // With `pick` (one row) picked_ gets its largest instead, by the head's
+  // sketch where there is one, and no logits are left.
   void run(int64_t T, int64_t logitsFrom, bool oneToken, float *logitsHost,
-           int32_t *top = nullptr);
+           int32_t *top = nullptr, bool pick = false);
   // Whether a mixer of T tokens takes Dense.h's products, its normed streams
   // binary16 (xn16_).
   bool halfMixer(const Tensor &downInject, const Tensor &up, int64_t T) const;
   // Rows t0..t0 + n of a halfMixer, whose normed streams are rows xnRow.. of
   // xn16_: cur16_ rows t0.., and out and injw rows t0.. when not null.
+  // Whether one row of this mixer runs as one launch (kernels::hcStep), and
+  // that launch: the post-mix of `blk` (none when null), the norm and the
+  // mixer of the streams `res`, into `out` and, with `inject`, the weights
+  // the next post-mix reads (injw_ from then on).
+  bool stepsMixer(const Tensor &downInject, const Tensor &up) const;
+  void mixStep(float *res, const float *blk, const Tensor &norm,
+               const Tensor &downInject, const Tensor &up, float *out,
+               bool inject);
+  // Throws where a launch whose blocks wait for others of it (hcStep) saw
+  // them run out of order; the pass's rows are then not to be used. Read
+  // with the stream synchronized, after the flag's copy to the host.
+  void checkWaits();
   void halfMixRows(const Tensor &downInject, const Tensor &up, int64_t xnRow,
                    int64_t t0, int64_t n, float *out, float *injw);
   // A hyper-connection mixer; `normed`: the streams' grouped norm is already
@@ -182,7 +239,8 @@ private:
   // binary16 for Dense.h's product.
   bool halfRows(const Tensor &w, int64_t T) const;
   void ple(const Qwen4Layer &L, int64_t T);
-  const void *quantizeCur(int64_t T);
+  const void *quantizeCur(int64_t T,
+                          std::initializer_list<const Tensor *> weights);
   void gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T);
   // `keysOnly`: the tokens' rows enter the layer's caches and nothing is
   // attended.
@@ -250,13 +308,15 @@ private:
 
   // The one-token step as a HIP graph (HIPEP_GGUF_GRAPH=0: launched each
   // time), captured at the second step so the first initializes the kernels.
-  // Two graphs: [0] attends densely, [1] selects (QSA); a step takes [1]
-  // once its position sees more pools than the budget, where the dense one
-  // would differ.
+  // Two graphs of a step that leaves logits: [0] attends densely, [1]
+  // selects (QSA); a step takes [1] once its position sees more pools than
+  // the budget, where the dense one would differ. [2] and [3] are the same
+  // of a step that leaves its pick.
   bool useGraph_ = true;
-  int64_t oneTokenSteps_[2] = {0, 0};
-  hipGraph_t graph_[2] = {nullptr, nullptr};
-  hipGraphExec_t graphExec_[2] = {nullptr, nullptr};
+  static constexpr int kStepGraphs = 4;
+  int64_t oneTokenSteps_[kStepGraphs] = {};
+  hipGraph_t graph_[kStepGraphs] = {};
+  hipGraphExec_t graphExec_[kStepGraphs] = {};
   bool stepSelects_ = false; // the one-token step being run or captured
 
   // What a step reads from the host, staged in pinned memory: the position,
@@ -264,8 +324,17 @@ private:
   int64_t *stagePos_ = nullptr;
   int32_t *stageTokens_ = nullptr;
   int32_t *stagePle_ = nullptr;
-  int64_t *pos_ = nullptr; // device: the pass's first rows' positions
-
+  // Device: the pass's first rows' positions, then the terms the delta
+  // rules' logs hold (ruleHeldDev_ reads it there), then signal_.
+  int64_t *pos_ = nullptr;
+  // What the blocks of a launch that wait for others of it count in: zero
+  // when a pass starts (staged), and signalBase_ once the launches so far
+  // are done. late_ is set by a block that waited in vain; it is copied to
+  // the host with a pick, after stagePicked_.
+  int32_t *signal_ = nullptr, *late_ = nullptr;
+  int64_t signalBase_ = 0;
+  // signalBase_ after a step graph's launches, as its capture left it.
+  int64_t graphSignals_[kStepGraphs] = {};
   // Device memory, and pinned host memory, the dtor frees.
   std::vector<void *> allocations_, pinned_;
   void *allocBytes(size_t bytes, bool pinned);
@@ -280,6 +349,18 @@ private:
   // windows are one allocation, layer after layer (convSlab_).
   float *convSlab_ = nullptr;
   std::vector<float *> convState_, ssmState_;
+  // Where StepGdn.h runs the model's delta rule, a pass of a few rows leaves
+  // the states as they are and logs its rows' terms: each layer's log, and
+  // the terms they hold, every layer's as many. A pass of more rows writes
+  // the states whole, after prepareRules() has made them the sequence's.
+  std::vector<step::GdnLog> ruleLog_;
+  int64_t ruleHeld_ = 0;
+  const int32_t *ruleHeldDev_ = nullptr;
+  step::GdnLog allocRuleLog();
+  bool logsRules(int64_t T) const; // whether a pass of T rows logs
+  // Before a pass of T rows: a full log, or any ahead of a pass that does
+  // not log, goes into the states.
+  void prepareRules(int64_t T);
   std::vector<void *> kCache_, vCache_;
   std::vector<int64_t> slot_;
   float *pleState_ = nullptr;
@@ -288,6 +369,9 @@ private:
   int32_t *tokens_ = nullptr, *pleIdx_ = nullptr, *ids_ = nullptr;
   float *res_ = nullptr, *xn_ = nullptr, *gate_ = nullptr, *loInj_ = nullptr,
         *lo_ = nullptr, *injw_ = nullptr, *cur_ = nullptr, *blk_ = nullptr;
+  // hcStep writes the next post-mix's weights beside those it reads (the two
+  // then change places), and passes the streams' norms between its blocks.
+  float *injwNext_ = nullptr, *hcScales_ = nullptr;
   float *qkvz_ = nullptr, *ba_ = nullptr, *conv_ = nullptr, *q_ = nullptr,
         *k_ = nullptr, *v_ = nullptr, *g_ = nullptr, *beta_ = nullptr,
         *gdnOut_ = nullptr, *y_ = nullptr;
@@ -323,6 +407,11 @@ private:
         *expertHidden_ = nullptr, *moeOut_ = nullptr, *shGate_ = nullptr,
         *shUp_ = nullptr, *shDown_ = nullptr;
   void *curQ8_ = nullptr, *hiddenQ8_ = nullptr;
+  // A few tokens, where StepMoe.h has products for the layer's expert
+  // tensors: each expert's weighted output, and the shared expert's gate.
+  float *moeParts_ = nullptr, *sharedGain_ = nullptr;
+  // The counts of a layer's one launch (step::Block::counts).
+  int32_t *blockCounts_ = nullptr;
   // Many tokens: the experts' MMQ products, routed rows sorted by expert.
   float *expertGate_ = nullptr, *moeProjected_ = nullptr;
   void *moeWorkspace_ = nullptr;
@@ -359,6 +448,34 @@ private:
   float *logits_ = nullptr; // [logitRows_, nVocab]
   int64_t logitRows_ = 1;
 
+  // greedy(): a step's pick (device, and staged), and, where the head has a
+  // sketch (set up at the first pick; null: picks are by the head), the
+  // sketch, a step's input against it, the tokens' bounds, and the tokens
+  // left to score with their logits.
+  head::Pick *picked_ = nullptr, *stagePicked_ = nullptr;
+  bool pickSetUp_ = false;
+  void setUpPick();
+  // A sketched pick whose step has run, stagePicked_ read back: counted, or,
+  // where the sketch left no token (logits that are not numbers) or more
+  // than it scores, made by the head from its input, which cur_ still holds.
+  void settlePick();
+  uint32_t *pickSigns_ = nullptr, *pickHalves_ = nullptr, *pickInput_ = nullptr;
+  float *pickRows_ = nullptr, *pickFloats_ = nullptr, *pickLower_ = nullptr,
+        *pickUpper_ = nullptr, *pickBest_ = nullptr, *pickLogits_ = nullptr;
+  int32_t *pickCandidates_ = nullptr, *pickCount_ = nullptr;
+  // With drafts the sketch takes the rows of a round's pass at once
+  // (pickMany_ of them at most, each with the buffers above): their picks
+  // (device, and staged), and whether the pass last run left them.
+  int64_t pickMany_ = 0;
+  head::Pick *passPicks_ = nullptr, *stagePassPicks_ = nullptr;
+  int32_t *stagePickCount_ = nullptr;
+  bool passSketched_ = false;
+  // stagePassPicks_ of a pass of T rows read back, into stageTop: counted,
+  // or, where a row's are not the sketch's to make (settlePick), all made by
+  // the head from the rows' inputs in cur_, through `top`.
+  void settlePassPicks(int64_t T, int32_t *top, int32_t *stageTop);
+  HeadStats headStats_;
+
   // Drafted generation.
   int64_t draft_ = 0;       // drafts a round; 0: none of the below
   int64_t specRows_ = 0;    // rows a speculative pass holds: draft_ + 1
@@ -372,6 +489,13 @@ private:
   // The state a speculative pass's rule leaves, per delta rule layer: the
   // sequence's once every row of the pass is kept (commit() swaps the two).
   std::vector<float *> ssmAlt_;
+  // A speculative pass that logs its rules' terms leaves them as the logs'
+  // last, uncounted. Where the logs fill before its last row, the rows after
+  // read the folded states in ssmAlt_ and log to ruleLogAlt_: the sequence's
+  // once a row past the first specCut_ is kept. specCut_ < 0: the pass did
+  // not log.
+  std::vector<step::GdnLog> ruleLogAlt_;
+  int64_t specCut_ = -1;
   float *specPleIn_ = nullptr; // PLE's convolution inputs, specRows_ rows
   // The trunk's streams after the sequence's last token, [hc, E]: what the
   // MTP block's row for the next token reads.

@@ -31,9 +31,13 @@ hip_add_library(hipep_gguf STATIC
   Dense.hip
   Dflash2.hip
   Draft.hip
+  HeadPick.hip
   Kernels.hip
   Moe.hip
   Qsa.hip
+  Step.hip
+  StepGdn.hip
+  StepMoe.hip
   INCLUDE_DIRECTORIES
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/lib/Runtime/Kernels/include"

@@ -7,6 +7,7 @@
 
 #include "HipCheck.h"
 #include "Kernels.h"
+#include "Step.h"
 
 #include "hip_custom_kernels.h"
 
@@ -43,7 +44,7 @@ void Ops::quantize(const float *act, void *q8, int64_t M, int64_t K,
 void Ops::matmul(const float *act, const void *q8, const Tensor &w, float *out,
                  int64_t M) {
   const int format = kquantFormat(w.type);
-  if (q8 && M <= 8 && format >= 0) {
+  if (q8 && M <= 8 && format >= 0 && !step::reads(w.type, w.ne[0])) {
     HIPEP_KERNEL(hip_kquant_matmul_q8_1(stream_, q8, w.data, out, M, w.ne[1],
                                         w.ne[0], 1, format));
     return;
@@ -59,6 +60,10 @@ void Ops::matmul(const float *act, const Tensor &w, float *out, int64_t M) {
   if (M > maxRows_ || K > maxK_)
     throw std::runtime_error(
         "a product is larger than the scratch was sized for");
+  if (M <= step::kRows && step::reads(w.type, K)) {
+    HIPEP_HIP(step::product(stream_, act, w.data, w.type, out, M, N, K));
+    return;
+  }
   if (w.type == kF32 || w.type == kF16 || w.type == kBF16) {
     HIPEP_HIP(kernels::denseMatmul(stream_, act, w.data, w.type, out, M, N, K));
     return;

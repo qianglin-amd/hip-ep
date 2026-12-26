@@ -6,6 +6,7 @@
 #include "Kernels.h"
 
 #include "GgufFile.h"
+#include "StepWeights.h"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -122,25 +123,11 @@ __global__ void hcLowRankKernel(const float *x, int64_t ld, float *lo,
     injw[t * hc + (c - lowRank)] = 2.0f * sigmoidf(v);
 }
 
-// A Q8_0 block: an F16 scale, then 32 int8 values, 34 bytes 2-aligned.
-constexpr int kQ8_0Bytes = 34;
-
-// The dot product of a Q8_0 block's values with 32 floats (16-aligned).
-__device__ inline float q8_0Dot(const uint8_t *block, const float *x) {
-  const uint16_t *h = reinterpret_cast<const uint16_t *>(block);
-  const float d = __half2float(__ushort_as_half(h[0]));
-  float sum = 0.0f;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const float4 xv = reinterpret_cast<const float4 *>(x)[i];
-    const uint16_t u0 = h[1 + 2 * i], u1 = h[2 + 2 * i];
-    sum += static_cast<float>(static_cast<int8_t>(u0 & 0xff)) * xv.x +
-           static_cast<float>(static_cast<int8_t>(u0 >> 8)) * xv.y +
-           static_cast<float>(static_cast<int8_t>(u1 & 0xff)) * xv.z +
-           static_cast<float>(static_cast<int8_t>(u1 >> 8)) * xv.w;
-  }
-  return sum * d;
-}
+// A Q8_0 block: an F16 scale, then 32 int8 values, 34 bytes 2-aligned. A
+// thread reads it as the products of a few rows do (StepWeights.h): its
+// loads together, then every token's row against it.
+using step::Q8_0Values;
+constexpr int kQ8_0Bytes = Q8_0Values::kBytes;
 
 // Block c: column c over K split between the block's threads. MaxTokens
 // bounds T: a token's sums are the same whatever the bound, and a step of
@@ -154,10 +141,18 @@ __global__ void hcDownQ8_0Kernel(const float *xn, const uint8_t *w, float *lo,
   const int64_t blocks = K / 32;
   const uint8_t *row = w + c * blocks * kQ8_0Bytes;
   float acc[MaxTokens] = {};
-  for (int64_t b = threadIdx.x; b < blocks; b += blockDim.x)
-    for (int m = 0; m < MaxTokens; ++m)
+  for (int64_t b = threadIdx.x; b < blocks; b += blockDim.x) {
+    const Q8_0Values::Raw raw = Q8_0Values::fetch(row + b * kQ8_0Bytes);
+    const step::Row first = step::fetchRow(xn + b * 32);
+    float values[step::kValues];
+    const float d = Q8_0Values::decode(raw, values);
+    acc[0] += step::dotValues(values, first) * d;
+#pragma unroll
+    for (int m = 1; m < MaxTokens; ++m)
       if (m < T)
-        acc[m] += q8_0Dot(row + b * kQ8_0Bytes, xn + m * K + b * 32);
+        acc[m] +=
+            step::dotValues(values, step::fetchRow(xn + m * K + b * 32)) * d;
+  }
   for (int m = 0; m < MaxTokens; ++m) {
     if (m >= T)
       break;
@@ -194,10 +189,19 @@ __global__ void hcUpMixQ8_0Kernel(const float *lo, const uint8_t *w,
     float acc[MaxTokens] = {};
     if (e < E) {
       const uint8_t *row = w + (stream * E + e) * blocks * kQ8_0Bytes;
-      for (int64_t b = part; b < blocks; b += kHcUpThreadsPerRow)
-        for (int m = 0; m < MaxTokens; ++m)
+      for (int64_t b = part; b < blocks; b += kHcUpThreadsPerRow) {
+        const Q8_0Values::Raw raw = Q8_0Values::fetch(row + b * kQ8_0Bytes);
+        const step::Row first = step::fetchRow(lo + b * 32);
+        float values[step::kValues];
+        const float d = Q8_0Values::decode(raw, values);
+        acc[0] += step::dotValues(values, first) * d;
+#pragma unroll
+        for (int m = 1; m < MaxTokens; ++m)
           if (m < T)
-            acc[m] += q8_0Dot(row + b * kQ8_0Bytes, lo + m * lowRank + b * 32);
+            acc[m] += step::dotValues(
+                          values, step::fetchRow(lo + m * lowRank + b * 32)) *
+                      d;
+      }
     }
     for (int m = 0; m < MaxTokens; ++m) {
       float v = acc[m];
@@ -281,6 +285,246 @@ __global__ void hcPostMixNormKernel(float *res, const float *block,
     if (e < E)
       xn[ts * E + e] = v[i] * scale * g[e];
   }
+}
+
+// hcPostMixNormKernel where a stream's row is 32 values a thread, a block
+// (t, s): the sums a thread of hcStepKernel makes of the same values, so a
+// row's norm is the same from either.
+__global__ void hcPostMixNormRowsKernel(float *res, const float *block,
+                                        const float *injw, const float *gamma,
+                                        float *xn, int64_t hc, int64_t E,
+                                        float eps) {
+  __shared__ float scratch[32];
+  const int64_t ts = blockIdx.x; // t * hc + s
+  const int64_t t = ts / hc, s = ts % hc;
+  const int64_t e0 = static_cast<int64_t>(threadIdx.x) * step::kValues;
+  const step::Row streamRow = step::fetchRow(res + ts * E + e0);
+  step::Row blockRow = {};
+  if (block)
+    blockRow = step::fetchRow(block + t * E + e0);
+  const step::Row g = step::fetchRow(gamma + s * E + e0);
+  const float weight = block ? injw[ts] : 0.0f;
+  float v[step::kValues];
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < step::kValues; ++i) {
+    v[i] = __uint_as_float(streamRow.x[i / 4][i % 4]);
+    if (block)
+      v[i] += __uint_as_float(blockRow.x[i / 4][i % 4]) * weight;
+    sum += v[i] * v[i];
+  }
+  sum = blockSum(sum, scratch);
+  const float norm = rsqrtf(sum / static_cast<float>(E) + eps);
+#pragma unroll
+  for (int i = 0; i < step::kValues; ++i) {
+    if (block)
+      res[ts * E + e0 + i] = v[i];
+    xn[ts * E + e0 + i] =
+        v[i] * norm * __uint_as_float(g.x[i / 4][i % 4]);
+  }
+}
+
+// One row's mixer in one launch (hcStep): the first downBlocks blocks are the
+// post-mix, the norm and the low-rank product, the rest the gates and the
+// mix. Nothing but the streams goes through memory between them.
+constexpr int kHcStepDownRows = 2;
+constexpr int kHcStepUpRows = 4;
+constexpr int kHcStepMaxColumns = kBlock / 8 * kHcStepUpRows;
+constexpr int kHcStepWaves = kBlock / 32;
+// A wait this long has met blocks that ran out of order, not slow ones.
+constexpr int kHcStepSpins = 1 << 22;
+
+// Block `block`: kHcStepDownRows columns of the product, a thread its 32
+// values of each of them and of the streams. Thread 0 writes what the
+// block's columns are, and then counts the block done.
+__device__ __forceinline__ void
+hcStepDown(const float *res, const float *blk, const float *injwOld,
+           const float *gamma, const uint8_t *w, float *lo, float *injwNew,
+           float *scales, int32_t *done, int N, int lowRank, int hc, int E,
+           float eps, float scale, int block) {
+  __shared__ float squares[kHcStepWaves];
+  __shared__ float part[kHcStepWaves][kHcStepDownRows];
+  const int tid = threadIdx.x;
+  const int perStream = E / step::kValues;
+  const int s = tid / perStream;
+  const int64_t e0 = static_cast<int64_t>(tid % perStream) * step::kValues;
+  const int c0 = block * kHcStepDownRows;
+  const int64_t K = static_cast<int64_t>(hc) * E;
+  Q8_0Values::Raw raw[kHcStepDownRows];
+#pragma unroll
+  for (int r = 0; r < kHcStepDownRows; ++r) {
+    const int c = c0 + r < N ? c0 + r : N - 1;
+    raw[r] = Q8_0Values::fetch(
+        w + (static_cast<int64_t>(c) * (K / step::kValues) + tid) * kQ8_0Bytes);
+  }
+  const step::Row g = step::fetchRow(gamma + s * E + e0);
+  const step::Row streamRow = step::fetchRow(res + s * E + e0);
+  step::Row blockRow = {};
+  if (blk)
+    blockRow = step::fetchRow(blk + e0);
+  const float weight = blk ? injwOld[s] : 0.0f;
+  float values[kHcStepDownRows][step::kValues], d[kHcStepDownRows];
+#pragma unroll
+  for (int r = 0; r < kHcStepDownRows; ++r)
+    d[r] = Q8_0Values::decode(raw[r], values[r]);
+  const int wave = tid / warpSize, lane = tid % warpSize;
+  const int streamWaves = perStream / warpSize;
+  float v[step::kValues];
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < step::kValues; ++i) {
+    v[i] = __uint_as_float(streamRow.x[i / 4][i % 4]);
+    if (blk)
+      v[i] += __uint_as_float(blockRow.x[i / 4][i % 4]) * weight;
+    sum += v[i] * v[i];
+  }
+  sum = warpSum(sum);
+  if (lane == 0)
+    squares[wave] = sum;
+  __syncthreads();
+  float total = 0.0f;
+  const int firstWave = wave / streamWaves * streamWaves;
+  for (int j = 0; j < streamWaves; ++j)
+    total += squares[firstWave + j];
+  const float norm = rsqrtf(total / static_cast<float>(E) + eps);
+  // The blocks after the product's take each stream's norm from here.
+  if (block == 0 && tid == 0)
+    for (int st = 0; st < hc; ++st) {
+      float of = 0.0f;
+      for (int j = 0; j < streamWaves; ++j)
+        of += squares[st * streamWaves + j];
+      scales[st] = rsqrtf(of / static_cast<float>(E) + eps);
+    }
+  step::Row xn;
+#pragma unroll
+  for (int i = 0; i < step::kValues; ++i)
+    xn.x[i / 4][i % 4] =
+        __float_as_uint(v[i] * norm * __uint_as_float(g.x[i / 4][i % 4]));
+#pragma unroll
+  for (int r = 0; r < kHcStepDownRows; ++r) {
+    float acc = 0.0f;
+    acc += step::dotValues(values[r], xn) * d[r];
+    acc = warpSum(acc);
+    if (lane == 0)
+      part[wave][r] = acc;
+  }
+  __syncthreads();
+  if (tid != 0)
+    return;
+#pragma unroll
+  for (int r = 0; r < kHcStepDownRows; ++r) {
+    const int c = c0 + r;
+    if (c >= N)
+      break;
+    float sumOf = 0.0f;
+    for (int j = 0; j < kHcStepWaves; ++j)
+      sumOf += part[j][r];
+    const float x = sumOf * scale;
+    if (c < lowRank)
+      lo[c] = siluf(x);
+    else if (injwNew)
+      injwNew[c - lowRank] = 2.0f * sigmoidf(x);
+  }
+  __hip_atomic_fetch_add(done, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+// Block `block`: kBlock / parts groups of kHcStepUpRows consecutive columns
+// of a stream, a thread 32 values of each of a group's rows. Its weights
+// fetched, and the streams at its columns, it waits for the product's
+// blocks; then the gates, the streams' post-mix and norm at those columns,
+// and their mix.
+__device__ __forceinline__ void
+hcStepUp(const float *lo, const uint8_t *w, float *res, const float *blk,
+         const float *injwOld, const float *gamma, const float *scales,
+         float *out, const int32_t *done, int target, int32_t *late, int hc,
+         int E, int lowRank, int block) {
+  __shared__ float gates[8][kHcStepMaxColumns];
+  const int tid = threadIdx.x;
+  const int parts = lowRank / step::kValues;
+  const int groups = kBlock / parts / hc; // of a stream
+  const int columns = groups * kHcStepUpRows;
+  const int part = tid % parts;
+  const int group = tid / parts;
+  const int s = group / groups, q = group % groups;
+  const int64_t e0 = static_cast<int64_t>(block) * columns;
+  const int col = q * kHcStepUpRows;
+  Q8_0Values::Raw raw[kHcStepUpRows];
+#pragma unroll
+  for (int r = 0; r < kHcStepUpRows; ++r) {
+    const int64_t e = e0 + col + r < E ? e0 + col + r : E - 1;
+    raw[r] = Q8_0Values::fetch(
+        w + ((static_cast<int64_t>(s) * E + e) * parts + part) * kQ8_0Bytes);
+  }
+  // This thread's column: the streams there as they were.
+  const int64_t e = e0 + tid;
+  const bool mixes = tid < columns && e < E;
+  float was[8] = {}, gain[8] = {}, weight[8] = {};
+  float blockValue = 0.0f;
+  if (mixes) {
+#pragma unroll
+    for (int st = 0; st < 8; ++st)
+      if (st < hc) {
+        was[st] = res[static_cast<int64_t>(st) * E + e];
+        gain[st] = gamma[static_cast<int64_t>(st) * E + e];
+        if (blk)
+          weight[st] = injwOld[st];
+      }
+    if (blk)
+      blockValue = blk[e];
+  }
+  float values[kHcStepUpRows][step::kValues], d[kHcStepUpRows];
+#pragma unroll
+  for (int r = 0; r < kHcStepUpRows; ++r)
+    d[r] = Q8_0Values::decode(raw[r], values[r]);
+  int spins = 0;
+  while (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) <
+         target)
+    if (++spins > kHcStepSpins) {
+      if (tid == 0)
+        *late = 1;
+      break;
+    }
+  const step::Row row = step::fetchRow(lo + part * step::kValues);
+#pragma unroll
+  for (int r = 0; r < kHcStepUpRows; ++r) {
+    float v = 0.0f;
+    v += step::dotValues(values[r], row) * d[r];
+    for (int offset = parts / 2; offset > 0; offset /= 2)
+      v += __shfl_xor(v, offset);
+    if (part == 0)
+      gates[s][col + r] = v;
+  }
+  __syncthreads();
+  if (!mixes)
+    return;
+  float acc = 0.0f;
+#pragma unroll
+  for (int st = 0; st < 8; ++st)
+    if (st < hc) {
+      float v = was[st];
+      if (blk) {
+        v += blockValue * weight[st];
+        res[static_cast<int64_t>(st) * E + e] = v;
+      }
+      const float xn = v * scales[st] * gain[st];
+      acc += xn * sigmoidf(gates[st][tid]);
+    }
+  out[e] = acc * (1.0f / static_cast<float>(hc));
+}
+
+__global__ void __launch_bounds__(kBlock)
+    hcStepKernel(float *res, const float *blk, const float *injwOld,
+                 const float *gamma, const uint8_t *down, const uint8_t *up,
+                 float *lo, float *injwNew, float *scales, float *out,
+                 int32_t *done, int base, int32_t *late, int N, int lowRank,
+                 int hc, int E, float eps, float scale, int downBlocks) {
+  const int block = static_cast<int>(blockIdx.x);
+  if (block < downBlocks)
+    hcStepDown(res, blk, injwOld, gamma, down, lo, injwNew, scales, done, N,
+               lowRank, hc, E, eps, scale, block);
+  else
+    hcStepUp(lo, up, res, blk, injwOld, gamma, scales, out, done,
+             base + downBlocks, late, hc, E, lowRank, block - downBlocks);
 }
 
 template <typename W> __device__ inline float loadWeight(const W *w, int64_t i);
@@ -979,12 +1223,58 @@ hipError_t hcPostMix(hipStream_t s, float *res, const float *block,
 hipError_t hcPostMixNorm(hipStream_t s, float *res, const float *block,
                          const float *injw, const float *gamma, float *xn,
                          int64_t T, int64_t hc, int64_t E, float eps) {
-  if (E > kBlock * kPostNormPerThread)
+  const bool rows = E % (step::kValues * 32) == 0 && E / step::kValues <= kBlock;
+  if (E > kBlock * kPostNormPerThread || (!block && !rows))
     return hipErrorInvalidValue;
   (void)hipGetLastError();
-  hipLaunchKernelGGL(hcPostMixNormKernel, dim3(static_cast<unsigned>(T * hc)),
-                     dim3(kBlock), 0, s, res, block, injw, gamma, xn, hc, E,
-                     eps);
+  if (rows)
+    hipLaunchKernelGGL(hcPostMixNormRowsKernel,
+                       dim3(static_cast<unsigned>(T * hc)),
+                       dim3(static_cast<unsigned>(E / step::kValues)), 0, s,
+                       res, block, injw, gamma, xn, hc, E, eps);
+  else
+    hipLaunchKernelGGL(hcPostMixNormKernel, dim3(static_cast<unsigned>(T * hc)),
+                       dim3(kBlock), 0, s, res, block, injw, gamma, xn, hc, E,
+                       eps);
+  return launched();
+}
+
+bool hcSteps(int64_t N, int64_t K, int64_t lowRank, int64_t hc, int64_t E) {
+  const int64_t parts = lowRank / step::kValues;
+  return K == hc * E && K / step::kValues == kBlock && hc >= 1 && hc <= 8 &&
+         E % (step::kValues * 32) == 0 && lowRank % step::kValues == 0 &&
+         parts >= 1 && (parts & (parts - 1)) == 0 &&
+         kBlock % (parts * hc) == 0 &&
+         kBlock / parts / hc * kHcStepUpRows <= kHcStepMaxColumns &&
+         N >= lowRank && N <= lowRank + hc;
+}
+
+int64_t hcStepCount(int64_t N) {
+  return (N + kHcStepDownRows - 1) / kHcStepDownRows;
+}
+
+hipError_t hcStep(hipStream_t s, float *res, const float *block,
+                  const float *injwOld, const float *gamma, const void *down,
+                  const void *up, float *lo, float *injwNew, float *scales,
+                  float *out, int32_t *done, int64_t base, int32_t *late,
+                  int64_t N, int64_t K, int64_t lowRank, int64_t hc, int64_t E,
+                  float eps) {
+  if (!hcSteps(N, K, lowRank, hc, E) || (N > lowRank && !injwNew))
+    return hipErrorInvalidValue;
+  const int64_t columns =
+      kBlock / (lowRank / step::kValues) / hc * kHcStepUpRows;
+  const int64_t downBlocks = hcStepCount(N);
+  const int64_t upBlocks = (E + columns - 1) / columns;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(hcStepKernel,
+                     dim3(static_cast<unsigned>(downBlocks + upBlocks)),
+                     dim3(kBlock), 0, s, res, block, injwOld, gamma,
+                     static_cast<const uint8_t *>(down),
+                     static_cast<const uint8_t *>(up), lo, injwNew, scales, out,
+                     done, static_cast<int>(base), late, static_cast<int>(N),
+                     static_cast<int>(lowRank), static_cast<int>(hc),
+                     static_cast<int>(E), eps, 1.0f / static_cast<float>(hc),
+                     static_cast<int>(downBlocks));
   return launched();
 }
 
