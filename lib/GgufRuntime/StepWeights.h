@@ -179,6 +179,36 @@ __device__ __forceinline__ void productPart(const float *x, const uint8_t *w,
       acc[m] = dotValues(v, fetchRow(x + m * K + b * kValues)) * scale;
 }
 
+// productPart() of Group consecutive weight rows from n on at once, each row
+// of x loaded once for all of them: acc [Group][MaxRows]. A row past the
+// weight's N reads the values of its last.
+template <typename Values, int MaxRows, int Group>
+__device__ __forceinline__ void
+productParts(const float *x, const uint8_t *w, int64_t T, int64_t n, int64_t N,
+             int64_t K, int perRow, int b, float (*acc)[MaxRows]) {
+  typename Values::Raw raw[Group];
+#pragma unroll
+  for (int r = 0; r < Group; ++r) {
+    const int64_t row = n + r < N ? n + r : N - 1;
+    raw[r] = Values::fetch(w + (row * perRow + b) * Values::kBytes);
+  }
+  const Row first = fetchRow(x + b * kValues);
+  float v[Group][kValues], scale[Group];
+#pragma unroll
+  for (int r = 0; r < Group; ++r) {
+    scale[r] = Values::decode(raw[r], v[r]);
+    acc[r][0] = dotValues(v[r], first) * scale[r];
+  }
+#pragma unroll
+  for (int m = 1; m < MaxRows; ++m)
+    if (m < T) {
+      const Row row = fetchRow(x + m * K + b * kValues);
+#pragma unroll
+      for (int r = 0; r < Group; ++r)
+        acc[r][m] = dotValues(v[r], row) * scale[r];
+    }
+}
+
 // The same of two weights at once: g and u [MaxRows].
 template <typename Values, int MaxRows>
 __device__ __forceinline__ void
@@ -208,46 +238,70 @@ constexpr int kMaxWaves = kBlock / 32;
 
 __device__ inline float siluf(float x) { return x / (1.0f + __expf(-x)); }
 
-// acc [MaxRows] holds a thread's part of each row's sum for its weight row,
-// whose threads are `perRow` consecutive ones of the block (a power of two):
-// the first of them is left holding the sums. `part` is shared memory. The
-// order of the additions depends on perRow alone.
-template <int MaxRows>
-__device__ __forceinline__ void sumWeightRow(float *acc, int64_t T, int perRow,
-                                             float (*part)[MaxRows]) {
-  const int tid = threadIdx.x;
-  if (perRow <= warpSize) {
-#pragma unroll
-    for (int m = 0; m < MaxRows; ++m)
-      if (m < T)
-        for (int offset = perRow / 2; offset > 0; offset /= 2)
-          acc[m] += __shfl_xor(acc[m], offset);
-    return;
-  }
-  const int lane = tid % warpSize, wave = tid / warpSize;
-#pragma unroll
-  for (int m = 0; m < MaxRows; ++m)
-    if (m < T) {
-      float v = acc[m];
-      for (int offset = warpSize / 2; offset > 0; offset /= 2)
-        v += __shfl_xor(v, offset);
-      if (lane == 0)
-        part[wave][m] = v;
-    }
-  __syncthreads();
-  if (tid % perRow != 0)
-    return;
-  const int waves = perRow / warpSize;
-#pragma unroll
-  for (int m = 0; m < MaxRows; ++m)
-    if (m < T) {
-      float sum = 0.0f;
-      for (int j = 0; j < waves; ++j)
-        sum += part[wave + j][m];
-      acc[m] = sum;
-    }
-}
+// What a thread holds of its weight row's sums once sumWeightRow has made
+// them: those of rows first .. first + rows, in acc [0 .. rows), if any.
+struct Held {
+  bool any;
+  int first, rows;
+};
 
+// acc [MaxRows] holds a thread's part of each row's sum for its weight row,
+// whose threads are `perRow` consecutive ones of the block (a power of two,
+// as MaxRows is). A row's sum is that of a tree over a wave's threads - a
+// thread and the one `offset` away adding each other's, the offset halving -
+// and then, of a weight row of several waves, of the waves' sums from the
+// first on: the order of the additions depends on perRow alone.
+//
+// Both threads of a pair would make the same sum of every row. So while
+// they hold several rows the lower goes on with the lower half of them and
+// the upper with the upper half, each sent only the half it keeps: eight
+// rows are four, two and one exchanges and then one a level, not eight a
+// level. The threads are left holding different rows (Held); `part` is
+// shared memory, read where perRow is over a wave.
+template <int MaxRows>
+__device__ __forceinline__ Held sumWeightRow(float *acc, int perRow,
+                                             float (*part)[MaxRows]) {
+  static_assert(MaxRows <= 32 && (MaxRows & (MaxRows - 1)) == 0,
+                "a wave's threads share the rows by halves");
+  const int tid = threadIdx.x;
+  const int lane = tid % warpSize;
+  const int width = perRow < warpSize ? perRow : warpSize;
+  int offset = width / 2, first = 0, rows = MaxRows;
+#pragma unroll
+  for (int half = MaxRows / 2; half > 0; half /= 2)
+    if (offset > 0) {
+      const bool upper = (lane & offset) != 0;
+      const int from = (lane ^ offset) << 2;
+#pragma unroll
+      for (int j = 0; j < half; ++j) {
+        const float keep = upper ? acc[j + half] : acc[j];
+        const float send = upper ? acc[j] : acc[j + half];
+        acc[j] = keep + __hip_ds_bpermutef(from, send);
+      }
+      first += upper ? half : 0;
+      rows = half;
+      offset /= 2;
+    }
+  for (; offset > 0; offset /= 2)
+    acc[0] += __hip_ds_bpermutef((lane ^ offset) << 2, acc[0]);
+  // Threads left with the same row's sum: the first of them holds it.
+  const int alike = width > MaxRows ? width / MaxRows : 1;
+  const bool holds = (lane & (alike - 1)) == 0;
+  if (perRow <= warpSize)
+    return {holds, first, rows};
+  const int wave = tid / warpSize;
+  if (holds)
+    part[wave][first] = acc[0];
+  __syncthreads();
+  if (!holds || tid % perRow >= warpSize)
+    return {false, 0, 0};
+  const int waves = perRow / warpSize;
+  float sum = 0.0f;
+  for (int j = 0; j < waves; ++j)
+    sum += part[wave + j][first];
+  acc[0] = sum;
+  return {true, first, 1};
+}
 } // namespace hipep::gguf::step
 
 #endif // HIPEP_GGUF_STEPWEIGHTS_H

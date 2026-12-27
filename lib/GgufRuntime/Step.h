@@ -6,8 +6,9 @@
 // Products of the few rows of a one-token step or of a drafted round's pass
 // with a dense weight. Such a pass reads every weight once and computes next
 // to nothing with it, so what it takes is what the weights' bytes take to
-// arrive: a thread here holds 32 values of one weight row, issues their loads
-// together, and multiplies every row of the pass with them (StepWeights.h).
+// arrive: a thread here holds 32 values of one weight row, or of two, issues
+// their loads together, and multiplies every row of the pass with them
+// (StepWeights.h).
 // The rows are F32 as they are - nothing is quantized first.
 //
 // A row's sums are the same whatever the number of rows beside it: a token of

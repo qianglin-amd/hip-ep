@@ -166,6 +166,62 @@ __global__ void hcDownQ8_0Kernel(const float *xn, const uint8_t *w, float *lo,
   }
 }
 
+// hcDownQ8_0Kernel where a column's K is a block's threads of 32 values
+// each: Group columns a block, a token's row loaded once for them, and the
+// tokens' sums shared between the threads as the step products' are
+// (step::sumWeightRow, whose additions are blockSum's).
+template <int MaxTokens, int Group>
+__global__ void hcDownRowsKernel(const float *xn, const uint8_t *w, float *lo,
+                                 float *injw, int64_t T, int64_t N, int64_t K,
+                                 int64_t lowRank, int64_t hc, float scale) {
+  __shared__ float part[Group][step::kMaxWaves][MaxTokens];
+  const int b = threadIdx.x;
+  const int64_t c0 = static_cast<int64_t>(blockIdx.x) * Group;
+  Q8_0Values::Raw raw[Group];
+#pragma unroll
+  for (int r = 0; r < Group; ++r) {
+    // A column past the last reads the last, and writes nothing.
+    const int64_t c = c0 + r < N ? c0 + r : N - 1;
+    raw[r] = Q8_0Values::fetch(w + (c * kBlock + b) * kQ8_0Bytes);
+  }
+  const step::Row first = step::fetchRow(xn + b * 32);
+  float values[Group][step::kValues], d[Group];
+  float acc[Group][MaxTokens] = {};
+#pragma unroll
+  for (int r = 0; r < Group; ++r) {
+    d[r] = Q8_0Values::decode(raw[r], values[r]);
+    acc[r][0] += step::dotValues(values[r], first) * d[r];
+  }
+#pragma unroll
+  for (int m = 1; m < MaxTokens; ++m)
+    if (m < T) {
+      const step::Row row = step::fetchRow(xn + m * K + b * 32);
+#pragma unroll
+      for (int r = 0; r < Group; ++r)
+        acc[r][m] += step::dotValues(values[r], row) * d[r];
+    }
+  step::Held held = {};
+#pragma unroll
+  for (int r = 0; r < Group; ++r)
+    held = step::sumWeightRow<MaxTokens>(acc[r], kBlock, part[r]);
+  if (!held.any)
+    return;
+#pragma unroll
+  for (int r = 0; r < Group; ++r)
+#pragma unroll
+    for (int j = 0; j < MaxTokens; ++j) {
+      const int m = held.first + j;
+      const int64_t c = c0 + r;
+      if (j >= held.rows || m >= T || c >= N)
+        continue;
+      const float v = acc[r][j] * scale;
+      if (c < lowRank)
+        lo[m * lowRank + c] = siluf(v);
+      else
+        injw[m * hc + (c - lowRank)] = 2.0f * sigmoidf(v);
+    }
+}
+
 // Block: 8 consecutive columns e of every stream, 8 threads a weight row (a
 // row of lowRank values is lowRank / 32 blocks; each thread takes every 8th).
 constexpr int kHcUpColumns = 8;
@@ -1178,7 +1234,23 @@ hipError_t hcDownQ8_0(hipStream_t s, const float *xn, const void *w, float *lo,
   const dim3 grid(static_cast<unsigned>(N));
   const uint8_t *weight = static_cast<const uint8_t *>(w);
   (void)hipGetLastError();
-  if (T <= 4)
+  if (K / 32 == kBlock) {
+    // Two columns a block; the registers of as few tokens as hold T.
+    const dim3 pairs(static_cast<unsigned>((N + 1) / 2));
+    if (T == 1)
+      hipLaunchKernelGGL((hcDownRowsKernel<1, 2>), pairs, dim3(kBlock), 0, s,
+                         xn, weight, lo, injw, T, N, K, lowRank, hc, scale);
+    else if (T == 2)
+      hipLaunchKernelGGL((hcDownRowsKernel<2, 2>), pairs, dim3(kBlock), 0, s,
+                         xn, weight, lo, injw, T, N, K, lowRank, hc, scale);
+    else if (T <= 4)
+      hipLaunchKernelGGL((hcDownRowsKernel<4, 2>), pairs, dim3(kBlock), 0, s,
+                         xn, weight, lo, injw, T, N, K, lowRank, hc, scale);
+    else
+      hipLaunchKernelGGL((hcDownRowsKernel<kHcFusedRows, 2>), pairs,
+                         dim3(kBlock), 0, s, xn, weight, lo, injw, T, N, K,
+                         lowRank, hc, scale);
+  } else if (T <= 4)
     hipLaunchKernelGGL(hcDownQ8_0Kernel<4>, grid, dim3(kBlock), 0, s, xn,
                        weight, lo, injw, T, K, lowRank, hc, scale);
   else

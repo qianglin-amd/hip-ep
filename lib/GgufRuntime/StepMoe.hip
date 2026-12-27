@@ -261,8 +261,8 @@ expertSwigluRows(const float *x, const uint8_t *gate, const uint8_t *up,
   float g[1], u[1];
   g[0] = Values::dot(rawGate, part, held, s, table);
   u[0] = Values::dot(rawUp, part, held, s, table);
-  sumWeightRow<1>(g, 1, perRow, partGate);
-  sumWeightRow<1>(u, 1, perRow, partUp);
+  sumWeightRow<1>(g, perRow, partGate);
+  sumWeightRow<1>(u, perRow, partUp);
   const float value = siluf(g[0]) * u[0];
   if (!routed) {
     if (b == 0 && n < F)
@@ -313,7 +313,7 @@ expertDownRows(const float *hidden, const uint8_t *down, const int32_t *ids,
   const float weight = weights[slot];
   const Sums s = shareSums<Values>(held, b, perRow, sums, table);
   float sum[1] = {Values::dot(raw, part, held, s, table)};
-  sumWeightRow<1>(sum, 1, perRow, partSum);
+  sumWeightRow<1>(sum, perRow, partSum);
   const float value = weight * sum[0];
   if (!routed) {
     if (b == 0 && n < E)
@@ -381,7 +381,7 @@ __device__ __forceinline__ void productRows(const float *x, const uint8_t *w,
   float acc[1] = {};
   if (n < N)
     productPart<Values, 1>(x, w, 1, n, K, perRow, b, acc);
-  sumWeightRow<1>(acc, 1, perRow, part);
+  sumWeightRow<1>(acc, perRow, part);
   if (b == 0)
     handed[tid / perRow] = acc[0];
   __syncthreads();
@@ -406,8 +406,8 @@ swigluRows(const float *x, const uint8_t *gate, const uint8_t *up,
   float g[1] = {}, u[1] = {};
   if (n < F)
     swigluPart<Values, 1>(x, gate, up, 1, n, K, perRow, b, g, u);
-  sumWeightRow<1>(g, 1, perRow, partGate);
-  sumWeightRow<1>(u, 1, perRow, partUp);
+  sumWeightRow<1>(g, perRow, partGate);
+  sumWeightRow<1>(u, perRow, partUp);
   if (b == 0)
     handed[tid / perRow] = siluf(g[0]) * u[0];
   __syncthreads();

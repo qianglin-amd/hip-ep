@@ -16,39 +16,51 @@ namespace {
 
 constexpr int kMaxRows = static_cast<int>(kRows);
 
-// A block kBlock / perRow weight rows, a thread kValues values of one. The
-// first row of the pass is loaded with the weight; MaxRows bounds T, and a
-// step of one token does not carry the registers of eight. With `bases`
-// terms [T, bases, N], a row's output is their sum, first to last, plus
-// gain [T] times its product.
-template <typename Values, int MaxRows>
+// A block kBlock / perRow groups of Group consecutive weight rows, a thread
+// kValues values of each row of one group: a row of the pass, which costs a
+// thread as many loads as a weight row's values and more, is loaded once for
+// the group. The first row of the pass is loaded with the weights; MaxRows
+// bounds T, and a step of one token does not carry the registers of eight.
+// With `bases` terms [T, bases, N], a row's output is their sum, first to
+// last, plus gain [T] times its product.
+template <typename Values, int MaxRows, int Group>
 __global__ void productKernel(const float *x, const uint8_t *w, float *out,
                               int64_t T, int64_t N, int64_t K, int perRow,
                               const float *base, int bases,
                               const float *gain) {
-  __shared__ float part[kMaxWaves][MaxRows];
+  __shared__ float part[Group][kMaxWaves][MaxRows];
   const int tid = threadIdx.x;
   const int64_t n =
-      static_cast<int64_t>(blockIdx.x) * (kBlock / perRow) + tid / perRow;
+      (static_cast<int64_t>(blockIdx.x) * (kBlock / perRow) + tid / perRow) *
+      Group;
   const int b = tid % perRow;
-  float acc[MaxRows] = {};
-  if (n < N)
-    productPart<Values, MaxRows>(x, w, T, n, K, perRow, b, acc);
-  sumWeightRow<MaxRows>(acc, T, perRow, part);
-  if (b != 0 || n >= N)
+  // Rows past the weight's, in its last block, read its last row's values
+  // and write nothing.
+  float acc[Group][MaxRows] = {};
+  productParts<Values, MaxRows, Group>(x, w, T, n, N, K, perRow, b, acc);
+  Held held = {};
+#pragma unroll
+  for (int r = 0; r < Group; ++r)
+    held = sumWeightRow<MaxRows>(acc[r], perRow, part[r]);
+  if (!held.any)
     return;
 #pragma unroll
-  for (int m = 0; m < MaxRows; ++m)
-    if (m < T) {
-      float v = acc[m];
+  for (int r = 0; r < Group; ++r)
+#pragma unroll
+    for (int j = 0; j < MaxRows; ++j) {
+      const int m = held.first + j;
+      if (j >= held.rows || m >= T || n + r >= N)
+        continue;
+      float v = acc[r][j];
       if (bases > 0) {
-        const float *terms = base + (m * bases) * N + n;
+        const float *terms =
+            base + (static_cast<int64_t>(m) * bases) * N + n + r;
         float sum = terms[0];
-        for (int j = 1; j < bases; ++j)
-          sum += terms[j * N];
+        for (int i = 1; i < bases; ++i)
+          sum += terms[i * N];
         v = sum + gain[m] * v;
       }
-      out[m * N + n] = v;
+      out[m * N + n + r] = v;
     }
 }
 
@@ -87,7 +99,7 @@ __global__ void rowsKernel(const float *x, const uint8_t *w, const int32_t *ids,
       const float scale = Values::decode(raw, v);
       acc[0] = dotValues(v, values) * scale;
     }
-    sumWeightRow<1>(acc, 1, perRow, part);
+    sumWeightRow<1>(acc, perRow, part);
     if (b == 0 && at < n)
       out[at] = acc[0];
     // The sums' shared memory is the next ids' to write.
@@ -109,18 +121,21 @@ __global__ void swigluKernel(const float *x, const uint8_t *gate,
   float g[MaxRows] = {}, u[MaxRows] = {};
   if (n < F)
     swigluPart<Values, MaxRows>(x, gate, up, T, n, K, perRow, b, g, u);
-  sumWeightRow<MaxRows>(g, T, perRow, partGate);
-  sumWeightRow<MaxRows>(u, T, perRow, partUp);
-  if (b != 0 || n >= F)
+  // A row's two sums are left with the same thread.
+  const Held held = sumWeightRow<MaxRows>(g, perRow, partGate);
+  sumWeightRow<MaxRows>(u, perRow, partUp);
+  if (!held.any || n >= F)
     return;
 #pragma unroll
-  for (int m = 0; m < MaxRows; ++m)
-    if (m < T)
-      hidden[m * F + n] = siluf(g[m]) * u[m];
+  for (int j = 0; j < MaxRows; ++j) {
+    const int m = held.first + j;
+    if (j < held.rows && m < T)
+      hidden[m * F + n] = siluf(g[j]) * u[j];
+  }
 }
 
-dim3 gridFor(int64_t N, int perRow) {
-  const int64_t rows = kBlock / perRow;
+dim3 gridFor(int64_t N, int perRow, int group = 1) {
+  const int64_t rows = static_cast<int64_t>(kBlock / perRow) * group;
   return dim3(static_cast<unsigned>((N + rows - 1) / rows));
 }
 
@@ -130,14 +145,26 @@ void launchProduct(hipStream_t s, const float *x, const void *w, float *out,
                    int bases, const float *gain) {
   const int perRow = static_cast<int>(K / kValues);
   const uint8_t *weight = static_cast<const uint8_t *>(w);
+  // The registers of as few rows as hold the pass's - the fewer a wave
+  // holds, the more of them are under way - and the weight rows two a
+  // thread where the rows' loads outweigh those registers: measured, with
+  // two rows of the pass, and with five and more.
   if (T == 1)
-    hipLaunchKernelGGL((productKernel<Values, 1>), gridFor(N, perRow),
+    hipLaunchKernelGGL((productKernel<Values, 1, 1>), gridFor(N, perRow),
+                       dim3(kBlock), 0, s, x, weight, out, T, N, K, perRow,
+                       base, bases, gain);
+  else if (T == 2)
+    hipLaunchKernelGGL((productKernel<Values, 2, 2>), gridFor(N, perRow, 2),
+                       dim3(kBlock), 0, s, x, weight, out, T, N, K, perRow,
+                       base, bases, gain);
+  else if (T <= 4)
+    hipLaunchKernelGGL((productKernel<Values, 4, 1>), gridFor(N, perRow),
                        dim3(kBlock), 0, s, x, weight, out, T, N, K, perRow,
                        base, bases, gain);
   else
-    hipLaunchKernelGGL((productKernel<Values, kMaxRows>), gridFor(N, perRow),
-                       dim3(kBlock), 0, s, x, weight, out, T, N, K, perRow,
-                       base, bases, gain);
+    hipLaunchKernelGGL((productKernel<Values, kMaxRows, 2>),
+                       gridFor(N, perRow, 2), dim3(kBlock), 0, s, x, weight,
+                       out, T, N, K, perRow, base, bases, gain);
 }
 
 template <typename Values>
@@ -160,6 +187,12 @@ void launchSwiglu(hipStream_t s, const float *x, const void *gate,
   const uint8_t *u = static_cast<const uint8_t *>(up);
   if (T == 1)
     hipLaunchKernelGGL((swigluKernel<Values, 1>), gridFor(F, perRow),
+                       dim3(kBlock), 0, s, x, g, u, hidden, T, F, K, perRow);
+  else if (T == 2)
+    hipLaunchKernelGGL((swigluKernel<Values, 2>), gridFor(F, perRow),
+                       dim3(kBlock), 0, s, x, g, u, hidden, T, F, K, perRow);
+  else if (T <= 4)
+    hipLaunchKernelGGL((swigluKernel<Values, 4>), gridFor(F, perRow),
                        dim3(kBlock), 0, s, x, g, u, hidden, T, F, K, perRow);
   else
     hipLaunchKernelGGL((swigluKernel<Values, kMaxRows>), gridFor(F, perRow),

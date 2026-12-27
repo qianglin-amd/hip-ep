@@ -283,6 +283,30 @@ every weight once, in place, F32 rows against it as they are:
   an order that depends on the row's length alone. A row of a pass so has
   the sums it has alone (see
   [A round's pass is a pass of steps](#a-rounds-pass-is-a-pass-of-steps)).
+
+  What a further row of the pass costs is not bytes - its floats are near -
+  but instructions: eight loads a thread, where the weight's values took
+  three, and the exchanges that add the threads' parts, five a wave for
+  every row. Two things keep a pass of eight rows near the cost of the
+  weights' bytes, neither changing an addition:
+  - *The rows' sums are shared between the threads* (`sumWeightRow`). The
+    sum of a weight row is a tree over a wave: a thread and the one `offset`
+    away add each other's parts, the offset halving. Both of a pair would
+    make the same sum of every row, so while they hold several rows the
+    lower goes on with the lower half of them and the upper with the upper
+    half, and each is sent only the half it keeps. Eight rows take four,
+    two and one exchanges and then one a level - nine, not forty - and leave
+    each row's sum with a thread of its own (`Held`).
+  - *A thread takes two weight rows* (`productKernel`'s `Group`) where the
+    rows' loads outweigh the registers that costs: a row of the pass is
+    then loaded once for both, and the two chains of sums run side by side.
+    The kernel exists for one, two, four and eight rows of the pass, and a
+    pass takes the smallest that holds it, since a wave with fewer
+    registers leaves room for more waves; which of them take two weight
+    rows (those of two rows, and of five and more) is what was measured.
+
+  The mixer's low-rank product of a few rows (`hcDownRowsKernel`) is built
+  the same way.
 - **Routed experts** (`StepMoe`). A block reads one expert of one token, a
   thread 64 values of one of its weight rows (Q4_K, Q5_K, Q6_K, IQ4_XS),
   the blocks of a launch one expert after another: the device delivers one
@@ -492,9 +516,10 @@ for bit as its step would, not merely closely:
 - **Products.** The steps' kernels (`Step`, `StepMoe`, the fused mixer
   products of `kHcFusedRows`) take each row of a pass by itself: a thread's
   chain of sums over its values, and the order in which a weight row's
-  threads are added, are those of a single row. The one-launch forms of a
-  step (`step::block`, `kernels::hcStep`) are built from the same device
-  functions as the launches a pass runs.
+  threads are added, are those of a single row - whichever thread of a pair
+  makes an addition, and however many weight rows a thread holds. The
+  one-launch forms of a step (`step::block`, `kernels::hcStep`) are built
+  from the same device functions as the launches a pass runs.
 - **The delta rule.** A pass's rows go through the logged rule one after
   another, each reading the terms of the rows before it as a step reads
   them, and a fold falls on the same token in a pass as in steps: a pass
