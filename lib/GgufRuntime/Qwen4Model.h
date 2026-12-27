@@ -5,7 +5,8 @@
 
 // Qwen4's mixture of experts (GGUF architecture "qwen4exp"): its
 // hyperparameters and its weights in device memory, where each tensor is read
-// in place by the kernels - packed blocks as GGUF stores them.
+// in place by the kernels - packed blocks as GGUF stores them, but for the
+// few the load rewrites where they lie (bindBlock).
 //
 // A layer keeps hc parallel residual streams (hyper-connections) in place of
 // layer norms; its token mixer is a gated delta rule (most layers) or full

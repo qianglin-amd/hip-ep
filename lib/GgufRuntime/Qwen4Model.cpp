@@ -135,6 +135,27 @@ uint64_t rowBytesOf(const Tensor &t) {
          traits->blockBytes;
 }
 
+// An F32 weight whose values all fit BF16 - the low half of every word is
+// zero, as a weight trained in BF16 and stored wide is - becomes BF16 where
+// it lies: the same values in half the bytes a pass reads.
+void packBf16(Tensor &t) {
+  if (!t || t.type != kF32)
+    return;
+  const uint64_t n = t.bytes / 4;
+  std::vector<uint32_t> wide(n);
+  void *data = const_cast<void *>(t.data);
+  HIPEP_HIP(hipMemcpy(wide.data(), data, n * 4, hipMemcpyDeviceToHost));
+  std::vector<uint16_t> high(n);
+  for (uint64_t i = 0; i < n; ++i) {
+    if (wide[i] & 0xffffu)
+      return;
+    high[i] = static_cast<uint16_t>(wide[i] >> 16);
+  }
+  HIPEP_HIP(hipMemcpy(data, high.data(), n * 2, hipMemcpyHostToDevice));
+  t.type = kBF16;
+  t.bytes = n * 2;
+}
+
 } // namespace
 
 Qwen4Model::~Qwen4Model() {
@@ -336,6 +357,7 @@ void Qwen4Model::bindBlock(Qwen4Layer &L, int64_t il) {
     L.pleConv1d = b("ple_conv1d.weight");
   }
   L.gateInp = b("ffn_gate_inp.weight");
+  packBf16(L.gateInp);
   L.gateExps = b("ffn_gate_exps.weight");
   L.upExps = b("ffn_up_exps.weight");
   L.downExps = b("ffn_down_exps.weight");

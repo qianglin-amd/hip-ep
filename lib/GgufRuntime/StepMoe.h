@@ -59,7 +59,7 @@ hipError_t expertDown(hipStream_t s, const float *hidden, const void *down,
 // weights coming while it waits for that.
 struct Block {
   const float *x;                  // [E]
-  const void *router;              // [experts, E], F32
+  const void *router;              // [experts, E], F32 or BF16
   const float *sharedGate;         // [E]
   const void *gate, *up;           // every expert's [F, E]
   const void *down;                // every expert's [E, F]
@@ -89,10 +89,10 @@ int64_t blockCount(int64_t experts, int64_t E, int64_t Fs);
 // as they end, and `base` what it holds when this launch starts: its blocks
 // wait for each other by it. Should blocks start in another order than the
 // launch relies on, *late is set to 1 and what is left is not the layer's.
-hipError_t block(hipStream_t s, const Block &at, uint32_t gateUpType,
-                 uint32_t downType, int32_t *done, int64_t base, int32_t *late,
-                 int64_t experts, int64_t k, int64_t E, int64_t F, int64_t Fs,
-                 float scale);
+hipError_t block(hipStream_t s, const Block &at, uint32_t routerType,
+                 uint32_t gateUpType, uint32_t downType, int32_t *done,
+                 int64_t base, int32_t *late, int64_t experts, int64_t k,
+                 int64_t E, int64_t F, int64_t Fs, float scale);
 
 } // namespace hipep::gguf::step
 

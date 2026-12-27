@@ -7,7 +7,8 @@ Licensed under the MIT License.
 hipep-gguf loads a GGUF model into device memory and runs it with a runtime
 of its own: no compiler, no graph capture of llama.cpp's splits, no llama.cpp.
 The model's forward pass is written per architecture in C++, its weights are
-read in place as GGUF stores them, and the work runs on hip-ep's custom
+read in place as GGUF stores them (but for
+[what the load prepares](#weights-prepared-at-load)), and the work runs on hip-ep's custom
 kernels plus a few of the runtime's own. It is a second path beside
 [the ggml backend](ggml-backend.md), which compiles the splits llama.cpp hands
 it; the two share the K-quant, Q8_1 and token-major GQA kernels.
@@ -110,6 +111,23 @@ a few percent more in total, and is the one to decide by.
 | `HeadPick` | the token of a row's largest logit, or the tokens of its largest few, through a sketch of the output head (`HeadPick.h`) |
 | `Qwen4Draft.cpp`, `Draft` | drafted generation: the MTP block's passes, the speculative pass and its commit, and their kernels (`Draft.h`) |
 | `Dflash2Model`, `Qwen4Dflash2.cpp`, `Dflash2` | a DFlash2 drafter: its file, its pass over a block of drafts, and that pass's kernels (`Dflash2.h`) |
+
+### Weights prepared at load
+
+A tensor is a view of its shard's allocation, and most are read as the file
+holds them. A few are rewritten once, where they lie, into what their kernels
+read best (`Qwen4Model::bindBlock`):
+
+- The gated delta rule's value heads are reordered into
+  `hip_gated_delta_net`'s q/k pairing, everywhere a value head's rows or
+  columns are.
+- A convolution kernel stored as F16 is widened to F32, and the MTP block's
+  `eh_proj` is cut into its embedding's columns and a stream's.
+- The router (`ffn_gate_inp`, F32) is packed to BF16 when every one of its
+  values fits - the low half of each word is zero, as a weight trained in
+  BF16 and stored wide is. The values are the same, so every product is bit
+  for bit what it was, in half the bytes: a megabyte less of a layer's
+  weights for a pass to read.
 
 ## The forward pass
 

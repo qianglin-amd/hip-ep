@@ -1228,9 +1228,10 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
       at.sharedHidden = shUp_;
       at.out = blk_;
       at.counts = blockCounts_;
-      HIPEP_HIP(step::block(stream_, at, L.gateExps.type, L.downExps.type,
-                            signal_, signalBase_, late_, hp_.nExpert, kUsed, E,
-                            F, Fs, hp_.expertWeightsScale));
+      HIPEP_HIP(step::block(stream_, at, L.gateInp.type, L.gateExps.type,
+                            L.downExps.type, signal_, signalBase_, late_,
+                            hp_.nExpert, kUsed, E, F, Fs,
+                            hp_.expertWeightsScale));
       signalBase_ += step::blockCount(hp_.nExpert, E, Fs);
       blkHalf_ = false;
       return;

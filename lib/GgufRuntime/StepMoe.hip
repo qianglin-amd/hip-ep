@@ -459,6 +459,7 @@ struct BlockArgs {
   int base;
   int experts, k, E, F, Fs;
   float scale;
+  bool routerHalf; // the router is BF16, not F32
   // Blocks of the router, of the shared expert's hidden rows and down rows,
   // and of one expert's hidden rows and down rows.
   int routerBlocks, sharedBlocks, sharedDownBlocks, swigluBlocks, downBlocks;
@@ -482,9 +483,13 @@ __global__ void __launch_bounds__(kBlock) blockKernel(BlockArgs a) {
   const Wait routerDone = {a.done, a.base, 0, kSharedUnit - 1, a.routerBlocks};
   const Wait routed = {a.done, a.base, 0, kSharedUnit - 1, a.routerBlocks + 1};
   if (block < a.routerBlocks) {
-    productRows<F32Values>(at.x, static_cast<const uint8_t *>(at.router),
-                           at.logits, a.experts, a.E, block, partA, handed,
-                           nullptr, 0, nullptr, a.done);
+    const uint8_t *router = static_cast<const uint8_t *>(at.router);
+    if (a.routerHalf)
+      productRows<BF16Values>(at.x, router, at.logits, a.experts, a.E, block,
+                              partA, handed, nullptr, 0, nullptr, a.done);
+    else
+      productRows<F32Values>(at.x, router, at.logits, a.experts, a.E, block,
+                             partA, handed, nullptr, 0, nullptr, a.done);
     return;
   }
   block -= a.routerBlocks;
@@ -714,8 +719,8 @@ bool blocks(uint32_t routerType, uint32_t sharedType, uint32_t sharedDownType,
             int64_t E, int64_t F, int64_t Fs) {
   if (!routes(gateUpType, downType, experts, k, E, F) || k > kHanded)
     return false;
-  if (routerType != kF32 || sharedType != kQ8_0 || sharedDownType != kQ8_0 ||
-      !reads(kF32, E) || !reads(kQ8_0, Fs))
+  if ((routerType != kF32 && routerType != kBF16) || sharedType != kQ8_0 ||
+      sharedDownType != kQ8_0 || !reads(routerType, E) || !reads(kQ8_0, Fs))
     return false;
   // Every block that is counted hands its rows to one wave, and the router's
   // count stays below the shared expert's unit.
@@ -731,14 +736,16 @@ int64_t blockCount(int64_t experts, int64_t E, int64_t Fs) {
          kSharedUnit * (blocksOf(Fs, E / kValues) + 1);
 }
 
-hipError_t block(hipStream_t s, const Block &at, uint32_t gateUpType,
-                 uint32_t downType, int32_t *done, int64_t base, int32_t *late,
-                 int64_t experts, int64_t k, int64_t E, int64_t F, int64_t Fs,
-                 float scale) {
-  if (!blocks(kF32, kQ8_0, kQ8_0, gateUpType, downType, experts, k, E, F, Fs) ||
+hipError_t block(hipStream_t s, const Block &at, uint32_t routerType,
+                 uint32_t gateUpType, uint32_t downType, int32_t *done,
+                 int64_t base, int32_t *late, int64_t experts, int64_t k,
+                 int64_t E, int64_t F, int64_t Fs, float scale) {
+  if (!blocks(routerType, kQ8_0, kQ8_0, gateUpType, downType, experts, k, E, F,
+              Fs) ||
       base < 0 || base > INT32_MAX - blockCount(experts, E, Fs))
     return hipErrorInvalidValue;
   BlockArgs a;
+  a.routerHalf = routerType == kBF16;
   a.at = at;
   a.done = done;
   a.late = late;
