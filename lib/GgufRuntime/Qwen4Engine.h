@@ -20,6 +20,7 @@
 
 #include "Dflash2Model.h"
 #include "HeadPick.h"
+#include "KvPages.h"
 #include "Ops.h"
 #include "Qwen4Model.h"
 #include "StepGdn.h"
@@ -37,7 +38,10 @@
 namespace hipep::gguf {
 
 struct EngineOptions {
-  int64_t context = 4096; // tokens the caches hold
+  int64_t context = 4096; // tokens the caches hold at most
+  // Positions a page of the caches holds (KvPages.h): a power of two, and at
+  // least what dense attention reads as one window. 0: 4096.
+  int64_t pageTokens = 0;
   int64_t maxBatch = 512; // tokens a micro-batch runs at once
   // Tokens a round of generate() drafts at most (up to kMaxDraft, and fewer
   // than maxBatch); 0: no drafter is run and generate() is not there.
@@ -134,6 +138,15 @@ public:
 
   int64_t position() const { return position_; }
   int64_t context() const { return capacity_; }
+  // The caches' pages: positions of one, bytes of one, how many the sequence
+  // has reached, and how many the context can come to.
+  struct PageUse {
+    int64_t positions, mapped, most;
+    uint64_t bytes;
+  };
+  PageUse pageUse() const {
+    return {pages_->positions(), pages_->mapped(), pagesMost_, pages_->bytes()};
+  }
   hipStream_t stream() const { return stream_; }
 
   // With HIPEP_GGUF_PROFILE=1 each stage of a forward pass is timed on the
@@ -374,7 +387,30 @@ private:
   // Before a pass of T rows: a full log, or any ahead of a pass that does
   // not log, goes into the states.
   void prepareRules(int64_t T);
-  std::vector<void *> kCache_, vCache_;
+  // The attention layers' caches, in pages (KvPages.h). A page holds, for
+  // each attention layer (slot), its positions' keys and values [G, D]
+  // (binary16) and, with QSA, the raw indexer keys [Di] (F32), the pooled
+  // ones of its pools [Di] (binary16) and, where the sparse kernel reads them
+  // so, the values again pool-major (qsa::poolValues). The first page is
+  // where dense attention reads its window (denseWindow_), in place.
+  struct CacheParts { // bytes from a page's start
+    int64_t keys = 0, values = 0, rawKeys = 0, pooledKeys = 0, valuePools = 0;
+  };
+  std::unique_ptr<KvPages> pages_;
+  std::vector<CacheParts> cacheParts_; // per slot
+  int64_t pagesMost_ = 0;
+  int64_t denseWindow_ = 0;
+  bool poolValues_ = false;
+  // A cache of positions, or (`pools`) of pools, as its kernels take it.
+  PagedRows paged(int64_t offset, bool pools = false) const;
+  void *firstPage(int64_t offset) const {
+    return static_cast<uint8_t *>(pages_->page(0)) + offset;
+  }
+  // Maps the pages of the positions before `upTo` and of those a round may
+  // write past them (its pass's rows, the drafts after the rows it keeps),
+  // as far as the context goes. Before the work that writes them is queued.
+  static constexpr int64_t kPagesAhead = 4 * (kMaxDraft + 1);
+  void reservePages(int64_t upTo);
   std::vector<int64_t> slot_;
   float *pleState_ = nullptr;
 
@@ -402,16 +438,6 @@ private:
   int64_t qsaBudget_ = 0; // pools a token attends to
   int64_t qsaPools_ = 0;  // pools the context holds
   int64_t qsaWords_ = 0;  // 32-bit words of a token's selection
-  // Per attention layer: the raw indexer keys and the pooled ones (binary16).
-  std::vector<float *> idxRaw_;
-  std::vector<void *> idxPooled_;
-  // The values again, pool-major (qsa::poolValues), where the sparse kernel
-  // reads them so.
-  std::vector<void *> vPool_;
-  int64_t valuePoolHalves() const { // whole pools over the context
-    const int64_t kpool = hp_.indexerKpool;
-    return (capacity_ + kpool - 1) / kpool * kpool * hp_.nHeadKv * hp_.headDim;
-  }
   float *idxNew_ = nullptr, *idxQ_ = nullptr, *qsaScores_ = nullptr;
   void *idxQRot_ = nullptr; // the indexer's queries, binary16
   uint32_t *qsaSel_ = nullptr;

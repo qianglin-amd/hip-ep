@@ -325,6 +325,7 @@ void Qwen4Engine::generate(int32_t token, std::vector<int32_t> &out) {
   if (position_ + 1 > capacity_)
     throw std::runtime_error("the sequence would pass the context of " +
                              std::to_string(capacity_) + " tokens");
+  reservePages(position_ + 1);
   if (draftPos_ != position_ || draftToken_ != token) {
     if (drafter_)
       dflashDraft(token);

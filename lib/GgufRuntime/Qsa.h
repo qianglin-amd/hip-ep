@@ -15,9 +15,14 @@
 // The attention kernel reads the selected cells in place from the caches: a
 // workgroup takes a few consecutive tokens, walks the union of their
 // selections and masks each token's own.
+//
+// The caches are paged (KvPages.h): a pool's cells, and the pools a block of
+// the scores reads, lie in one page.
 
 #ifndef HIPEP_GGUF_QSA_H
 #define HIPEP_GGUF_QSA_H
+
+#include "KvPages.h"
 
 #include <hip/hip_runtime.h>
 
@@ -31,15 +36,16 @@ constexpr int64_t kPoolStep = 16;
 // Pools completed by tokens *pos .. *pos + T - 1: pooled[j] (binary16) from
 // raw rows [kpool * j, +kpool) of raw [cells, D], RMS-normed with w [D], first
 // nRot values rotated NeoX-style to position kpool * j.
-hipError_t updatePools(hipStream_t s, const float *raw, void *pooled,
-                       const float *w, const int64_t *pos, int64_t T,
-                       int64_t kpool, int64_t D, int64_t nRot, float base,
-                       float eps);
+hipError_t updatePools(hipStream_t s, const PagedRows &raw,
+                       const PagedRows &pooled, const float *w,
+                       const int64_t *pos, int64_t T, int64_t kpool, int64_t D,
+                       int64_t nRot, float base, float eps);
 
 // scores [T, ld]: column j < nv(t) of token t is sum_h relu(q[t, h] .
-// pooled[j]) / sqrt(D) over H heads; q [T, H, D] and pooled
-// [pools rounded up to kPoolStep, D] are binary16.
-hipError_t scorePools(hipStream_t s, const void *q, const void *pooled,
+// pooled[j]) / sqrt(D) over H heads; q [T, H, D] and pooled [pools, D] are
+// binary16, and a page of pooled holds whole blocks of the kernel's pools
+// (1024 of them cover either kernel's).
+hipError_t scorePools(hipStream_t s, const void *q, const PagedRows &pooled,
                       float *scores, int64_t ld, const int64_t *pos, int64_t T,
                       int64_t H, int64_t D, int64_t kpool, int64_t maxPools);
 
@@ -56,9 +62,9 @@ bool poolMajorValues();
 // The values of the pools tokens *pos .. *pos + T - 1 are in, from the
 // token-major vCache [cells, G, D] into vPool [ceil(cells / kpool), G,
 // D * kpool], ordered as attend()'s matrix kernel reads them.
-hipError_t poolValues(hipStream_t s, const void *vCache, void *vPool,
-                      const int64_t *pos, int64_t T, int64_t cells, int64_t G,
-                      int64_t D, int64_t kpool);
+hipError_t poolValues(hipStream_t s, const PagedRows &vCache,
+                      const PagedRows &vPool, const int64_t *pos, int64_t T,
+                      int64_t cells, int64_t G, int64_t D, int64_t kpool);
 
 // Attention of q [T, H, D] (F32) over each token's selection (sel, at most
 // `budget` pools) and tail, read in place from the F16 caches - keys
@@ -69,11 +75,11 @@ hipError_t poolValues(hipStream_t s, const void *vCache, void *vPool,
 // sets the steps a token's keys fall in, and with them its rounding:
 // `alone` gives each token a workgroup of its own, whose output is then the
 // one a call of that token only has.
-hipError_t attend(hipStream_t s, const float *q, const void *kCache,
-                  const void *vCache, const void *vPool, const uint32_t *sel,
-                  int64_t words, const int64_t *pos, int64_t T, int64_t H,
-                  int64_t G, int64_t D, int64_t kpool, int64_t budget,
-                  float scale, float *out, bool alone = false);
+hipError_t attend(hipStream_t s, const float *q, const PagedRows &kCache,
+                  const PagedRows &vCache, const PagedRows *vPool,
+                  const uint32_t *sel, int64_t words, const int64_t *pos,
+                  int64_t T, int64_t H, int64_t G, int64_t D, int64_t kpool,
+                  int64_t budget, float scale, float *out, bool alone = false);
 
 } // namespace hipep::gguf::qsa
 

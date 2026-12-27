@@ -10,6 +10,8 @@
 #ifndef HIPEP_GGUF_KERNELS_H
 #define HIPEP_GGUF_KERNELS_H
 
+#include "KvPages.h"
+
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -155,12 +157,14 @@ hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const void *z,
 // first nRot values rotated NeoX-style at position *pos + t (nRot 0: none),
 // written as F32 or F16 to row t of dst - row *pos + t when dstAtPos (a
 // cache) - rows dstTokenStride elements apart, heads D apart. `pos` is device
-// memory, so a captured graph runs at any position.
+// memory, so a captured graph runs at any position. A paged cache is given
+// as `pages`, with a null dst.
 hipError_t headNormRope(hipStream_t s, const float *src, int64_t srcTokenStride,
                         int64_t srcHeadStride, const float *w, void *dst,
                         bool dstF16, bool dstAtPos, int64_t dstTokenStride,
                         int64_t T, int64_t H, int64_t D, int64_t nRot,
-                        const int64_t *pos, float base, float eps);
+                        const int64_t *pos, float base, float eps,
+                        const PagedRows *pages = nullptr);
 
 // An additive F16 mask [T, cap]: query t sees cache rows 0..*pos + t (`pos`
 // device memory).

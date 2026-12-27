@@ -33,9 +33,10 @@ library and the HIP runtime on the path.
 ```bash
 hipep-gguf info     -m model-00001-of-00002.gguf
 hipep-gguf generate -m model.gguf --tokens 760,6722,314 | --prompt ids.txt
-                    [-n 32] [-c 4096] [-b N]
+                    [-n 32] [-c 4096] [--kv-page 4096] [-b N]
                     [--draft 7 | --drafter drafter.gguf]
 hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-b N] [--prompt ids.txt]
+                    [-c N] [--kv-page 4096]
                     [--draft 7 | --drafter drafter.gguf] [--check]
                     [--pick-exact | --logits]
 hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]
@@ -62,6 +63,11 @@ a round's picks and a DFlash2 drafter's candidates by a pass over the head
 instead, and `--logits` copies a step's logits to the host, which picks.
 `bench --check` then compares the steps' picks with those made from their
 logits.
+
+`-c N` is the context, the positions a sequence may come to hold, and
+`--kv-page N` the positions a page of its caches holds (see
+[The caches in pages](#the-caches-in-pages)); both commands end by reporting
+how many pages the sequence mapped.
 
 A split model is opened by its first shard; the others are found by name.
 `kld` reads the log-probabilities `llama-perplexity --kl-divergence-base`
@@ -99,6 +105,7 @@ a few percent more in total, and is the one to decide by.
 | `GgufFile` | GGUF metadata and tensor table over every shard, memory-mapped |
 | `Qwen4Model` | hyperparameters; each shard's data section uploaded as one allocation, tensors views of it |
 | `Qwen4Engine` | one sequence: its caches and the forward pass over micro-batches |
+| `KvPages`, `KvPageRows.h` | the caches' pages: the host's pool of them and the table of their addresses, and the device code that finds a row through it |
 | `Ops` | products by a weight: up to 8 rows by `Step` where it reads the weight; packed blocks by the K-quant kernels (MMVQ for up to 8 rows, MMQ for more), dense F32/F16/BF16 by the runtime's own GEMV or tiled kernel |
 | `Kernels` | the runtime's own kernels (`Kernels.h` lists them) |
 | `Moe` | the routed experts of many tokens, grouped by expert (`Moe.h`) |
@@ -180,6 +187,68 @@ same. The gated
 delta rule runs on `hip_gated_delta_net` (chunked over F16 rows for many
 tokens); its value heads are reordered at load into that kernel's q/k
 pairing.
+
+### The caches in pages
+
+What a sequence keeps for each position - every attention layer's keys and
+values, the indexer's raw keys, and per pool its pooled key and the values
+again pool-major - is not held in allocations of the whole context. It lies
+in pages (`KvPages`): a page holds a fixed count of positions, 4096 unless
+`--kv-page` says otherwise (a power of two), and is one allocation with those
+positions' rows of every cache of every attention layer, the MTP block's
+among them: about 39 KiB a position for Qwen4-35B, 156.8 MiB a page.
+
+A page is mapped when the sequence first comes within a round's rows of it
+(`Qwen4Engine::reservePages`, called before the work that writes the page is
+queued), so a context costs the memory of the positions a sequence has
+reached, not of those it may reach: a context of 262144 positions starts as
+one page where it would otherwise be 10 GiB of caches before the first token.
+`reset()` zeroes the pages the last sequence reached and keeps them mapped.
+
+The pages' addresses are a table in device memory, and that table is all a
+kernel knows of where the caches are. A kernel that goes by position - the
+caches' writers, the pools, the scores, sparse attention - is handed a cache
+as `PagedRows`: the table, the cache's byte offset in a page and the page's
+shift. It finds row `r` at `table[r >> shift] + offset` plus the row's place
+in the page (`KvPageRows.h`), one more load a row from a table that stays in
+the cache. A cache indexed by pool has the shift less the pool's, so a
+pool's cells are always in one page, and a page holds whole blocks of the
+pools a workgroup of the scores walks. Which memory holds a range of a
+sequence is therefore the host's to decide, an entry at a time.
+
+That load stands between a kernel and the rows its pools name. The WMMA
+attention kernel reads the caches a step of four pools at a time, and a pass
+of a few rows is a few workgroups, each waiting on its loads in turn: a step
+that looks its own rows up is a load's latency longer, 16 % of the kernel.
+So a pass's workgroups look up the pages of the next step's rows while they
+work on this one's (`attendPairKernel<true>`), and are as fast as they were
+without pages. A micro-batch's grid fills the device; it is not latency that
+holds it but what its waves keep in registers, and there a step looks its
+own rows up (`attendPairKernel<false>`): looking ahead is 5 % slower for
+such a grid. A copy of the table in the workgroup's shared memory was slower
+than either for both.
+
+Dense attention is the one reader that takes a cache as a run of memory:
+`hip_token_major_gqa` reads a window in place. It is only run for tokens
+that see at most the budget's pools - the first 2051 positions of Qwen4-35B
+- so a page is never smaller than that window, and the first page is where
+the kernel reads it. Its window is the first page's rows whatever the
+context (all of a context shorter than a page, which allocates its own rows
+only), so a context of a page or more computes what any other does. A model
+without QSA attends densely throughout and has one page of the whole
+context.
+
+A new page is zeroed, and the table copied, on the engine's stream. Every
+fill of the engine's is: the stream is non-blocking, so it does not wait for
+the null stream, and `hipMemset` queues its fill there without waiting for
+it either. Such a fill lands when the null stream is next waited for, on
+whatever the engine's stream has written by then; only work on the engine's
+own stream is in its order.
+
+What paging costs is those loads. A prompt of 32768 tokens over nine pages
+decodes, drafted or not, within the percent that two runs differ by, and to
+the same tokens; its prefill's sparse attention is 4 % slower, 0.4 % of the
+prefill.
 
 ### Routed experts of many tokens
 
@@ -585,6 +654,11 @@ soon as one token of a pass is not its step's.
   multiples of 256. The dense products need gfx11, weights of Q8_0, F32 or
   BF16 and rows of a multiple of 256 values; the mixer's, four streams.
 - Most activation buffers hold a whole micro-batch, whichever path it takes.
+- A page of the caches is a power of two of positions, at least the window
+  dense attention reads and the pools a workgroup of the scores walks (4096
+  for Qwen4-35B; another `--kv-page` is refused); pools are a power of two
+  of cells. Pages are mapped and never unmapped or moved: a sequence cannot
+  yet give back or share the pages of positions it drops.
 - A DFlash2 drafter must be of the model's width and vocabulary, with
   weights of types the K-quant kernels read (its selector's tables Q8_0),
   blocks of at most 8 tokens, a selector over at most 16 candidates a row,

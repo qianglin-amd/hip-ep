@@ -239,10 +239,6 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     if (step::rules(Hk, Hv, Ds, hp_.ssmConv))
       ruleLog_.push_back(allocRuleLog());
   }
-  for (int64_t i = 0; i < attention; ++i) {
-    kCache_.push_back(alloc<uint16_t>(capacity_ * hp_.nHeadKv * D));
-    vCache_.push_back(alloc<uint16_t>(capacity_ * hp_.nHeadKv * D));
-  }
   if (hp_.pleLayer >= 0)
     pleState_ = alloc<float>((hp_.pleConv - 1) * hp_.pleNgram * hcE);
 
@@ -290,8 +286,9 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   qrot_ = alloc<float>(B * hp_.nHead * D);
   attnOut_ = alloc<float>(B * hp_.nHead * D);
   const int64_t kpool = hp_.indexerKpool;
-  qsa_ = kpool > 1 && hp_.indexerDim > 0 && capacity_ > hp_.indexerTopK &&
-         !model.layers().empty();
+  // Pools of a power of two of cells: a page of the caches holds whole ones.
+  qsa_ = kpool > 1 && (kpool & (kpool - 1)) == 0 && hp_.indexerDim > 0 &&
+         capacity_ > hp_.indexerTopK && !model.layers().empty();
   for (const Qwen4Layer &L : model.layers())
     if (!L.recurrent && !L.idxQ)
       qsa_ = false;
@@ -303,24 +300,67 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   // at most the budget's pools.
   const int64_t denseRows =
       qsa_ ? std::min(B, (qsaBudget_ + 1) * kpool - 1) : B;
-  mask_ = alloc<uint16_t>(denseRows * capacity_);
+
+  // The caches' pages. Dense attention reads one window of a cache in place,
+  // so a page holds what it reads: with QSA the positions of a token that
+  // still sees at most the budget's pools, and the whole context without.
+  {
+    const int64_t reads =
+        qsa_ ? roundUp((qsaBudget_ + 1) * kpool - 1, kKeyTile) : capacity_;
+    // The least page: that window, and with QSA the pools a workgroup of the
+    // scores walks (qsa::scorePools).
+    int64_t positions = qsa_ ? 4096 : 1;
+    while (positions < reads)
+      positions *= 2;
+    if (qsa_ && options.pageTokens != 0) {
+      const int64_t asked = options.pageTokens;
+      if (asked < positions || (asked & (asked - 1)) != 0)
+        throw std::runtime_error(
+            "a page of the caches holds a power of two of positions, " +
+            std::to_string(positions) + " at least");
+      positions = asked;
+    }
+    // A context of less than a page allocates its own rows only.
+    const int64_t rows = std::min(positions, capacity_);
+    const int64_t G = hp_.nHeadKv, Di = hp_.indexerDim;
+    poolValues_ = qsa_ && qsa::poolMajorValues();
+    int64_t bytes = 0;
+    auto part = [&](int64_t size) {
+      const int64_t at = bytes;
+      bytes += roundUp(size, 4096);
+      return at;
+    };
+    for (int64_t i = 0; i < attention; ++i) {
+      CacheParts p;
+      p.keys = part(rows * G * D * 2);
+      p.values = part(rows * G * D * 2);
+      if (qsa_) {
+        p.rawKeys = part(rows * Di * 4);
+        p.pooledKeys = part(roundUp(rows / kpool, qsa::kPoolStep) * Di * 2);
+        if (poolValues_)
+          p.valuePools = part(roundUp(rows, kpool) * G * D * 2);
+      }
+      cacheParts_.push_back(p);
+    }
+    pagesMost_ = (capacity_ + positions - 1) / positions;
+    pages_ = std::make_unique<KvPages>(
+        positions, static_cast<uint64_t>(std::max<int64_t>(bytes, 4096)),
+        pagesMost_);
+    pages_->reserve(1, stream_); // where dense attention reads its window
+    denseWindow_ = rows;
+  }
+  mask_ = alloc<uint16_t>(denseRows * denseWindow_);
   for (int64_t rows : {int64_t{1}, denseRows})
-    attnScratchBytes_ = std::max(
-        attnScratchBytes_, hip_token_major_gqa_scratch_size(
-                               1, rows, hp_.nHead, hp_.nHeadKv, capacity_, D));
+    attnScratchBytes_ =
+        std::max(attnScratchBytes_,
+                 hip_token_major_gqa_scratch_size(
+                     1, rows, hp_.nHead, hp_.nHeadKv, denseWindow_, D));
   attnScratch_ = alloc<uint8_t>(attnScratchBytes_);
 
   if (qsa_) {
     const int64_t Di = hp_.indexerDim;
     qsaPools_ = capacity_ / kpool;
     qsaWords_ = (qsaPools_ + 31) / 32;
-    for (int64_t i = 0; i < attention; ++i) {
-      idxRaw_.push_back(alloc<float>(capacity_ * Di));
-      idxPooled_.push_back(
-          alloc<uint16_t>(roundUp(qsaPools_, qsa::kPoolStep) * Di));
-      if (qsa::poolMajorValues())
-        vPool_.push_back(alloc<uint16_t>(valuePoolHalves()));
-    }
     idxNew_ = alloc<float>(B * Di);
     idxQ_ = alloc<float>(B * hp_.indexerHeads * Di);
     idxQRot_ = alloc<uint16_t>(B * hp_.indexerHeads * Di);
@@ -430,15 +470,9 @@ void Qwen4Engine::reset() {
   for (float *p : ssmState_)
     HIPEP_HIP(hipMemsetAsync(p, 0, Hv * Ds * Ds * 4, stream_));
   // Rows past the sequence are masked, but a masked row still meets a zero
-  // weight: keep them finite.
-  for (size_t i = 0; i < kCache_.size(); ++i) {
-    HIPEP_HIP(hipMemsetAsync(
-        kCache_[i], 0, capacity_ * hp_.nHeadKv * hp_.headDim * 2, stream_));
-    HIPEP_HIP(hipMemsetAsync(
-        vCache_[i], 0, capacity_ * hp_.nHeadKv * hp_.headDim * 2, stream_));
-  }
-  for (void *p : vPool_)
-    HIPEP_HIP(hipMemsetAsync(p, 0, valuePoolHalves() * 2, stream_));
+  // weight: the pages the last sequence reached are zero again, as a page is
+  // when it is mapped.
+  pages_->zero(stream_);
   if (pleState_)
     HIPEP_HIP(hipMemsetAsync(
         pleState_, 0, (hp_.pleConv - 1) * hp_.pleNgram * hp_.hc * hp_.nEmbd * 4,
@@ -461,11 +495,27 @@ void Qwen4Engine::reset() {
   draftPos_ = -1;
 }
 
+PagedRows Qwen4Engine::paged(int64_t offset, bool pools) const {
+  PagedRows rows;
+  rows.table = pages_->table();
+  rows.offset = offset;
+  rows.shift = pages_->shift();
+  if (pools)
+    for (int64_t k = hp_.indexerKpool; k > 1; k /= 2)
+      --rows.shift;
+  return rows;
+}
+
+void Qwen4Engine::reservePages(int64_t upTo) {
+  pages_->reserve(std::min(upTo + kPagesAhead, capacity_), stream_);
+}
+
 void Qwen4Engine::admit(int64_t n) {
   if (position_ + n > capacity_)
     throw std::runtime_error("the sequence would pass the context of " +
                              std::to_string(capacity_) + " tokens");
   draftPos_ = -1; // the pending drafts follow a token this does not run
+  reservePages(position_ + n);
   // Attention is dense: what QSA computes while its budget holds every cell a
   // query sees, an approximation of it past that.
   if (!qsa_ && !qsaWarned_ && hp_.indexerKpool > 0 &&
@@ -990,6 +1040,13 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
                             bool oneToken, bool keysOnly) {
   const int64_t H = hp_.nHead, G = hp_.nHeadKv, D = hp_.headDim;
   const int64_t pos0 = position_;
+  // The layer's caches: the kernels that go by position read the pages'
+  // table, dense attention its window in the first page.
+  const CacheParts &parts = cacheParts_[slot];
+  const PagedRows keys = paged(parts.keys), values = paged(parts.values);
+  const PagedRows valuePools = paged(parts.valuePools, /*pools=*/true);
+  const void *keyWindow = firstPage(parts.keys);
+  const void *valueWindow = firstPage(parts.values);
   {
     HIPEP_PROFILE("attn.proj");
     // wq's rows hold each head's query, then its gate.
@@ -1006,16 +1063,16 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
           stream_, qfull_, H * D * 2, D * 2,
           static_cast<const float *>(L.qNorm.data), qrot_, false, false, H * D,
           T, H, D, hp_.nRot, pos_, hp_.ropeBase, hp_.rmsEps));
-    HIPEP_HIP(kernels::headNormRope(stream_, kraw_, G * D, D,
-                                    static_cast<const float *>(L.kNorm.data),
-                                    kCache_[slot], true, true, G * D, T, G, D,
-                                    hp_.nRot, pos_, hp_.ropeBase, hp_.rmsEps));
-    HIPEP_HIP(kernels::headNormRope(stream_, vraw_, G * D, D, nullptr,
-                                    vCache_[slot], true, true, G * D, T, G, D,
-                                    0, pos_, hp_.ropeBase, hp_.rmsEps));
-    if (!vPool_.empty())
-      HIPEP_HIP(qsa::poolValues(stream_, vCache_[slot], vPool_[slot], pos_, T,
-                                capacity_, G, D, hp_.indexerKpool));
+    HIPEP_HIP(kernels::headNormRope(
+        stream_, kraw_, G * D, D, static_cast<const float *>(L.kNorm.data),
+        nullptr, true, true, G * D, T, G, D, hp_.nRot, pos_, hp_.ropeBase,
+        hp_.rmsEps, &keys));
+    HIPEP_HIP(kernels::headNormRope(stream_, vraw_, G * D, D, nullptr, nullptr,
+                                    true, true, G * D, T, G, D, 0, pos_,
+                                    hp_.ropeBase, hp_.rmsEps, &values));
+    if (poolValues_)
+      HIPEP_HIP(qsa::poolValues(stream_, values, valuePools, pos_, T, capacity_,
+                                G, D, hp_.indexerKpool));
   }
   if (keysOnly) {
     if (qsa_)
@@ -1041,37 +1098,38 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
              : T;
     HIPEP_PROFILE(dense < T ? "qsa.attend" : "attn.dense");
     if (dense > 0)
-      HIPEP_HIP(kernels::causalMask(stream_, mask_, dense, capacity_, pos_));
+      HIPEP_HIP(kernels::causalMask(stream_, mask_, dense, denseWindow_, pos_));
     for (int64_t t = 0; t < dense; ++t)
       HIPEP_KERNEL(hip_token_major_gqa(
-          stream_, qrot_ + t * H * D, kCache_[slot], vCache_[slot],
-          static_cast<const uint16_t *>(mask_) + t * capacity_,
-          attnOut_ + t * H * D, 1, 1, H, G, capacity_, pos_ + t, 1, D, 1, scale,
-          nullptr, attnScratch_, attnScratchBytes_));
+          stream_, qrot_ + t * H * D, keyWindow, valueWindow,
+          static_cast<const uint16_t *>(mask_) + t * denseWindow_,
+          attnOut_ + t * H * D, 1, 1, H, G, denseWindow_, pos_ + t, 1, D, 1,
+          scale, nullptr, attnScratch_, attnScratchBytes_));
     if (dense < T)
-      HIPEP_HIP(qsa::attend(
-          stream_, qrot_ + dense * H * D, kCache_[slot], vCache_[slot],
-          vPool_.empty() ? nullptr : vPool_[slot], qsaSel_ + dense * qsaWords_,
-          qsaWords_, pos_ + dense, T - dense, H, G, D, kpool, qsaBudget_, scale,
-          attnOut_ + dense * H * D,
-          /*alone=*/true));
+      HIPEP_HIP(qsa::attend(stream_, qrot_ + dense * H * D, keys, values,
+                            poolValues_ ? &valuePools : nullptr,
+                            qsaSel_ + dense * qsaWords_, qsaWords_,
+                            pos_ + dense, T - dense, H, G, D, kpool, qsaBudget_,
+                            scale, attnOut_ + dense * H * D,
+                            /*alone=*/true));
   } else if (select) {
     HIPEP_PROFILE("qsa.attend");
-    HIPEP_HIP(qsa::attend(stream_, qrot_, kCache_[slot], vCache_[slot],
-                          vPool_.empty() ? nullptr : vPool_[slot], qsaSel_,
+    HIPEP_HIP(qsa::attend(stream_, qrot_, keys, values,
+                          poolValues_ ? &valuePools : nullptr, qsaSel_,
                           qsaWords_, pos_, T, H, G, D, hp_.indexerKpool,
                           qsaBudget_, scale, attnOut_));
   } else {
     HIPEP_PROFILE("attn.dense");
-    // One token reads the whole cache's window up to the row it wrote (the
-    // kernel bounds its key tiles by that row, read from device memory), so
-    // a captured step runs at any position. More tokens read the window that
-    // holds them.
-    const int64_t window = oneToken ? capacity_ : roundUp(pos0 + T, kKeyTile);
+    // One token reads the whole window of the first page up to the row it
+    // wrote (the kernel bounds its key tiles by that row, read from device
+    // memory), so a captured step runs at any position dense attention is
+    // run at. More tokens read the window that holds them.
+    const int64_t window =
+        oneToken ? denseWindow_ : roundUp(pos0 + T, kKeyTile);
     HIPEP_HIP(kernels::causalMask(stream_, mask_, T, window, pos_));
     HIPEP_KERNEL(hip_token_major_gqa(
-        stream_, qrot_, kCache_[slot], vCache_[slot], mask_, attnOut_, 1, T, H,
-        G, window, oneToken ? pos_ : nullptr, oneToken ? 1 : 0, D, 1, scale,
+        stream_, qrot_, keyWindow, valueWindow, mask_, attnOut_, 1, T, H, G,
+        window, oneToken ? pos_ : nullptr, oneToken ? 1 : 0, D, 1, scale,
         nullptr, attnScratch_, attnScratchBytes_));
   }
   HIPEP_PROFILE("attn.out");
@@ -1141,15 +1199,18 @@ void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
                           bool select) {
   const int64_t Di = hp_.indexerDim, Hi = hp_.indexerHeads;
   const int64_t kpool = hp_.indexerKpool;
+  const PagedRows rawKeys = paged(cacheParts_[slot].rawKeys);
+  const PagedRows pooledKeys =
+      paged(cacheParts_[slot].pooledKeys, /*pools=*/true);
   {
     HIPEP_PROFILE("qsa.keys");
     // Raw keys into the cache at the tokens' rows, then the pools they
     // complete.
     product(cur_, curHalf(), nullptr, L.idxK, idxNew_, T);
-    HIPEP_HIP(kernels::headNormRope(stream_, idxNew_, Di, Di, nullptr,
-                                    idxRaw_[slot], false, true, Di, T, 1, Di, 0,
-                                    pos_, hp_.ropeBase, hp_.rmsEps));
-    HIPEP_HIP(qsa::updatePools(stream_, idxRaw_[slot], idxPooled_[slot],
+    HIPEP_HIP(kernels::headNormRope(stream_, idxNew_, Di, Di, nullptr, nullptr,
+                                    false, true, Di, T, 1, Di, 0, pos_,
+                                    hp_.ropeBase, hp_.rmsEps, &rawKeys));
+    HIPEP_HIP(qsa::updatePools(stream_, rawKeys, pooledKeys,
                                static_cast<const float *>(L.idxKNorm.data),
                                pos_, T, kpool, Di, hp_.nRot, hp_.ropeBase,
                                hp_.rmsEps));
@@ -1170,7 +1231,7 @@ void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
       T == 1 ? qsaPools_ : std::min(qsaPools_, (position_ + T) / kpool);
   {
     HIPEP_PROFILE("qsa.score");
-    HIPEP_HIP(qsa::scorePools(stream_, idxQRot_, idxPooled_[slot], qsaScores_,
+    HIPEP_HIP(qsa::scorePools(stream_, idxQRot_, pooledKeys, qsaScores_,
                               qsaPools_, pos_, T, Hi, Di, kpool, visible));
   }
   HIPEP_PROFILE("qsa.select");

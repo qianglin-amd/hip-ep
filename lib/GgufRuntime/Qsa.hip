@@ -5,6 +5,8 @@
 
 #include "Qsa.h"
 
+#include "KvPageRows.h"
+
 #include "hip_arch_compat.h"
 
 #include <hip/hip_fp16.h>
@@ -51,7 +53,7 @@ __device__ inline float blockSum(float v, float *scratch) {
 int64_t ceilDiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
 // Block j - first new pool: one pool, a thread a value (blockDim.x >= D).
-__global__ void updatePoolsKernel(const float *raw, __half *pooled,
+__global__ void updatePoolsKernel(PagedRows raw, PagedRows pooled,
                                   const float *w, const int64_t *pos, int64_t T,
                                   int64_t kpool, int64_t D, int64_t nRot,
                                   float base, float eps) {
@@ -68,8 +70,10 @@ __global__ void updatePoolsKernel(const float *raw, __half *pooled,
   const int d = threadIdx.x;
   float v = 0.0f;
   if (d < D) {
+    // A pool's cells are in one page.
+    const float *cells = pagedRowOf<const float>(raw, j * kpool, D);
     for (int64_t m = 0; m < kpool; ++m)
-      v += raw[(j * kpool + m) * D + d];
+      v += cells[m * D + d];
     v /= static_cast<float>(kpool);
   }
   const float sum = blockSum(d < D ? v * v : 0.0f, scratch);
@@ -90,7 +94,7 @@ __global__ void updatePoolsKernel(const float *raw, __half *pooled,
     const float x0 = vals[i], x1 = vals[i + half];
     y = d < half ? x0 * c - x1 * sn : x0 * sn + x1 * c;
   }
-  pooled[j * D + d] = __float2half(y);
+  pagedRowOf<__half>(pooled, j, D)[d] = __float2half(y);
 }
 
 constexpr int kScoreTokens = 8;
@@ -98,7 +102,7 @@ constexpr int kScorePools = 64;
 
 // Block (pool tile x, token tile y); D values a head, H heads.
 template <int D>
-__global__ void scorePoolsKernel(const __half *q, const __half *pooled,
+__global__ void scorePoolsKernel(const __half *q, PagedRows pooledRows,
                                  float *scores, int64_t ld, const int64_t *pos,
                                  int64_t T, int64_t H, int64_t kpool) {
   extern __shared__ float smem[];
@@ -111,6 +115,8 @@ __global__ void scorePoolsKernel(const __half *q, const __half *pooled,
   const int64_t nvMax = (pos0 + tLast + 1) / kpool;
   if (j0 >= nvMax)
     return;
+  // The block's pools are in one page (scorePools() checks).
+  const __half *pooled = pagedRowOf<const __half>(pooledRows, j0, D) - j0 * D;
   for (int64_t i = threadIdx.x; i < kScoreTokens * H * D; i += blockDim.x) {
     const int64_t tt = i / (H * D);
     qs[i] = t0 + tt < T ? __half2float(q[(t0 + tt) * H * D + i % (H * D)]) : 0.0f;
@@ -152,7 +158,7 @@ constexpr int kScoreSegment = 1024; // pools a workgroup scores
 constexpr int kScoreStep = 16;
 
 __global__ void __launch_bounds__(32)
-    scorePoolsWmmaKernel(const __half *q, const __half *pooled, float *scores,
+    scorePoolsWmmaKernel(const __half *q, PagedRows pooledRows, float *scores,
                          int64_t ld, const int64_t *pos, int64_t T,
                          int64_t kpool) {
 #if !defined(__HIP_DEVICE_COMPILE__) || (HIPDNN_HAS_WMMA && !HIPDNN_WMMA_GFX12)
@@ -165,6 +171,8 @@ __global__ void __launch_bounds__(32)
   const int64_t jEnd = min((pos0 + tLast + 1) / kpool, j0 + kScoreSegment);
   if (j0 >= jEnd)
     return;
+  // The segment's pools are in one page (scorePools() checks).
+  const __half *pooled = pagedRowOf<const __half>(pooledRows, j0, D) - j0 * D;
   Half16 qa[TILES][CHUNKS];
 #pragma unroll
   for (int m = 0; m < TILES; ++m) {
@@ -314,7 +322,7 @@ constexpr int kMaxPools = 12288; // pools a union may list (LDS budget)
 
 template <int D, int R, int KPOOL>
 __global__ void __launch_bounds__(kAttendThreads)
-    attendKernel(const float *q, const __half *kCache, const __half *vCache,
+    attendKernel(const float *q, PagedRows kCache, PagedRows vCache,
                  const uint32_t *sel, int64_t words, const int64_t *pos,
                  int64_t T, int64_t H, int64_t G, float scale, float *out,
                  int groupTokens) {
@@ -397,8 +405,10 @@ __global__ void __launch_bounds__(kAttendThreads)
       uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
       if (key / KPOOL < nb) {
         const int64_t cell = static_cast<int64_t>(list[b0 + key / KPOOL]) * KPOOL + key % KPOOL;
-        kv = reinterpret_cast<const uint4 *>(kCache + cell * rowStride + g * D)[part];
-        vv = reinterpret_cast<const uint4 *>(vCache + cell * rowStride + g * D)[part];
+        kv = reinterpret_cast<const uint4 *>(
+            pagedRowOf<const __half>(kCache, cell, rowStride) + g * D)[part];
+        vv = reinterpret_cast<const uint4 *>(
+            pagedRowOf<const __half>(vCache, cell, rowStride) + g * D)[part];
       }
       *reinterpret_cast<uint4 *>(&ks[key][part * 8]) = kv;
       *reinterpret_cast<uint4 *>(&vs[key][part * 8]) = vv;
@@ -463,13 +473,16 @@ __global__ void __launch_bounds__(kAttendThreads)
 // and the two pools their tails can be in.
 constexpr int kPairList = 1040;
 constexpr int kPairBudget = (kPairList - 2) / 2;
+// Workgroups of the pair kernel at most that look a step ahead
+// (attendPairKernel): a grid of so few does not fill the device.
+constexpr int64_t kAheadWorkgroups = 64;
 
 // Block (pool - the step's first pool, g): the pool's values of KV head g in
 // the order operand B reads them,
 // vPool[pool][g][col][n][key] = V[cell 4 pool + key][g][16 n + col]:
 // 16 keys of a value column are four pools' 8-byte groups, and what a lane
 // reads of a pool is contiguous.
-__global__ void poolValuesKernel(const __half *vCache, __half *vPool,
+__global__ void poolValuesKernel(PagedRows vCache, PagedRows vPool,
                                  const int64_t *pos, int64_t T, int64_t cells,
                                  int64_t G) {
   constexpr int D = 256, KPOOL = 4;
@@ -479,11 +492,14 @@ __global__ void poolValuesKernel(const __half *vCache, __half *vPool,
     return;
   const int64_t g = blockIdx.y;
   const int d = threadIdx.x, col = d % 16, n = d / 16;
-  __half *dst = vPool + (pool * G + g) * (D * KPOOL) + col * 64 + n * 4;
+  __half *dst = pagedRowOf<__half>(vPool, pool, G * D * KPOOL) +
+                g * (D * KPOOL) + col * 64 + n * 4;
+  // A pool's cells are in one page.
+  const __half *src = pagedRowOf<const __half>(vCache, pool * KPOOL, G * D);
 #pragma unroll
   for (int key = 0; key < KPOOL; ++key) {
     const int64_t cell = pool * KPOOL + key;
-    dst[key] = cell < cells ? vCache[(cell * G + g) * D + d] : __float2half(0.0f);
+    dst[key] = cell < cells ? src[(key * G + g) * D + d] : __float2half(0.0f);
   }
 }
 
@@ -504,8 +520,16 @@ __device__ __forceinline__ _Float16 saturateHalf(float v) {
 // Wave 1 holds the output and multiplies the previous step's probabilities,
 // rows by keys as operand A, by the values of the pool-major cache. A step
 // crosses in shared memory: two buffers, one barrier a step.
+//
+// A step reads rows of the caches that its pools name, so their pages'
+// addresses are between it and every read. Ahead: a step looks up the pages
+// of the next step's rows, and the table's answer is back by the time that
+// step starts - what a grid of a few workgroups, which waits on each load in
+// turn, is slower without. A grid that fills the device is not waiting but
+// held by what its waves keep in registers, and looks a step's own rows up.
+template <bool Ahead>
 __global__ void __launch_bounds__(64)
-    attendPairKernel(const float *q, const __half *kCache, const __half *vPool,
+    attendPairKernel(const float *q, PagedRows kCache, PagedRows vPool,
                      const uint32_t *sel, int64_t words, const int64_t *pos,
                      int64_t T, int64_t H, int64_t G, float scale, float *out,
                      int groupTokens) {
@@ -587,6 +611,10 @@ __global__ void __launch_bounds__(64)
       pick[j] = inList[j] ? entries[j] >> 24 : 0u;
     }
   };
+  // The step whose rows a step looks up.
+  auto lookedUp = [&](int c) {
+    return !Ahead ? c : c + 1 < steps ? c + 1 : c;
+  };
 
   if (wave == 0) {
     const int tok = col / R;
@@ -609,20 +637,31 @@ __global__ void __launch_bounds__(64)
       }
     }
     float m = -INFINITY, l = 0.0f;
+    // Operand A: this lane's key of a step is `col`, cell col % 4 of pool
+    // col / 4.
+    auto keyRow = [&](int c) {
+      int32_t pool[4];
+      uint32_t pick[4];
+      bool inList[4];
+      poolsOf(c, pool, pick, inList);
+      int32_t myPool = pool[0];
+#pragma unroll
+      for (int j = 1; j < 4; ++j)
+        myPool = col / 4 == j ? pool[j] : myPool;
+      return pagedRowOf<const __half>(
+                 kCache, static_cast<int64_t>(myPool) * KPOOL + col % 4,
+                 rowStride) +
+             g * D;
+    };
+    const __half *kr = Ahead ? keyRow(0) : nullptr;
     for (int c = 0; c < steps; ++c) {
       int32_t pool[4];
       uint32_t pick[4];
       bool inList[4];
       poolsOf(c, pool, pick, inList);
-      // Operand A: this lane's key is `col`, cell col % 4 of pool col / 4.
-      int32_t myPool = pool[0];
-#pragma unroll
-      for (int j = 1; j < 4; ++j)
-        myPool = col / 4 == j ? pool[j] : myPool;
-      const __half *kr = kCache +
-                         (static_cast<int64_t>(myPool) * KPOOL + col % 4) *
-                             rowStride +
-                         g * D;
+      const __half *looked = keyRow(lookedUp(c));
+      if (!Ahead)
+        kr = looked;
       Float8 s = {};
 #pragma unroll
       for (int kk = 0; kk < 16; ++kk) {
@@ -658,6 +697,7 @@ __global__ void __launch_bounds__(64)
       __builtin_memcpy(&probs[c % 2][half][col][0], &p, sizeof(p));
       rescale[c % 2][col % 2][col / 2] = corr;
       __syncthreads();
+      kr = looked;
     }
     sums[col % 2][col / 2] = l;
     __syncthreads();
@@ -668,13 +708,33 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
   for (int n = 0; n < 16; ++n)
     o[n] = Float8{};
+  // A step's four pools' values of this lane's column.
+  auto valueRows = [&](int c, const __half **rows) {
+    int32_t pool[4];
+    uint32_t pick[4];
+    bool inList[4];
+    poolsOf(c, pool, pick, inList);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      rows[j] = pagedRowOf<const __half>(vPool, pool[j], G * D * KPOOL) +
+                g * (D * KPOOL) + col * 64;
+  };
+  const __half *vr[4] = {};
+  if (Ahead)
+    valueRows(0, vr);
   __syncthreads(); // step 0 is being made
   for (int c = 0; c < steps; ++c) {
     int32_t pool[4];
     uint32_t pick[4];
     bool inList[4];
     poolsOf(c, pool, pick, inList);
-    const __half *vr[4];
+    const __half *looked[4];
+    valueRows(lookedUp(c), looked);
+    if (!Ahead) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        vr[j] = looked[j];
+    }
     // A cell no token of the workgroup attends to - one past the last
     // token's, or of no listed pool - has a probability of zero, and its
     // value still reached the sums' rounding: it goes in as +0, so that what
@@ -684,8 +744,6 @@ __global__ void __launch_bounds__(64)
     bool dead = false;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      vr[j] = vPool + (static_cast<int64_t>(pool[j]) * G + g) * (D * KPOOL) +
-              col * 64;
       live[j] = 0;
 #pragma unroll
       for (int k = 0; k < KPOOL; ++k)
@@ -736,6 +794,9 @@ __global__ void __launch_bounds__(64)
       }
     }
     __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      vr[j] = looked[j];
   }
   Float8 total;
   __builtin_memcpy(&total, &sums[half][0], sizeof(total));
@@ -772,36 +833,40 @@ bool useWmma() {
 
 bool poolMajorValues() { return useWmma(); }
 
-hipError_t poolValues(hipStream_t s, const void *vCache, void *vPool,
-                      const int64_t *pos, int64_t T, int64_t cells, int64_t G,
-                      int64_t D, int64_t kpool) {
+hipError_t poolValues(hipStream_t s, const PagedRows &vCache,
+                      const PagedRows &vPool, const int64_t *pos, int64_t T,
+                      int64_t cells, int64_t G, int64_t D, int64_t kpool) {
   if (D != 256 || kpool != 4)
     return hipErrorInvalidValue;
   (void)hipGetLastError();
   hipLaunchKernelGGL(poolValuesKernel,
                      dim3(static_cast<unsigned>(ceilDiv(T, kpool) + 1),
                           static_cast<unsigned>(G)),
-                     dim3(256), 0, s, static_cast<const __half *>(vCache),
-                     static_cast<__half *>(vPool), pos, T, cells, G);
+                     dim3(256), 0, s, vCache, vPool, pos, T, cells, G);
   return hipGetLastError();
 }
 
-hipError_t attend(hipStream_t s, const float *q, const void *kCache,
-                  const void *vCache, const void *vPool, const uint32_t *sel,
-                  int64_t words, const int64_t *pos, int64_t T, int64_t H,
-                  int64_t G, int64_t D, int64_t kpool, int64_t budget,
-                  float scale, float *out, bool alone) {
+hipError_t attend(hipStream_t s, const float *q, const PagedRows &kCache,
+                  const PagedRows &vCache, const PagedRows *vPool,
+                  const uint32_t *sel, int64_t words, const int64_t *pos,
+                  int64_t T, int64_t H, int64_t G, int64_t D, int64_t kpool,
+                  int64_t budget, float scale, float *out, bool alone) {
   if (D != 256 || H / G != 8 || kpool != 4 || H % G != 0)
     return hipErrorInvalidValue;
   (void)hipGetLastError();
   if (vPool && useWmma() && budget <= kPairBudget) {
     const int groupTokens = alone ? 1 : 2;
-    hipLaunchKernelGGL(attendPairKernel,
-                       dim3(static_cast<unsigned>(ceilDiv(T, groupTokens)),
-                            static_cast<unsigned>(G)),
-                       dim3(64), 0, s, q, static_cast<const __half *>(kCache),
-                       static_cast<const __half *>(vPool), sel, words, pos, T,
-                       H, G, scale, out, groupTokens);
+    const int64_t groups = ceilDiv(T, groupTokens);
+    const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(G));
+    // A pass's rows leave the device room; a micro-batch's fill it.
+    if (groups * G <= kAheadWorkgroups)
+      hipLaunchKernelGGL(attendPairKernel<true>, grid, dim3(64), 0, s, q,
+                         kCache, *vPool, sel, words, pos, T, H, G, scale, out,
+                         groupTokens);
+    else
+      hipLaunchKernelGGL(attendPairKernel<false>, grid, dim3(64), 0, s, q,
+                         kCache, *vPool, sel, words, pos, T, H, G, scale, out,
+                         groupTokens);
     return hipGetLastError();
   }
   constexpr int TT = kAttendRows / 8;
@@ -811,48 +876,51 @@ hipError_t attend(hipStream_t s, const float *q, const void *kCache,
   hipLaunchKernelGGL((attendKernel<256, 8, 4>),
                      dim3(static_cast<unsigned>(ceilDiv(T, groupTokens)),
                           static_cast<unsigned>(G)),
-                     dim3(kAttendThreads), 0, s, q,
-                     static_cast<const __half *>(kCache),
-                     static_cast<const __half *>(vCache), sel, words, pos, T, H,
-                     G, scale, out, groupTokens);
+                     dim3(kAttendThreads), 0, s, q, kCache, vCache, sel, words,
+                     pos, T, H, G, scale, out, groupTokens);
   return hipGetLastError();
 }
 
-hipError_t updatePools(hipStream_t s, const float *raw, void *pooled,
-                       const float *w, const int64_t *pos, int64_t T,
-                       int64_t kpool, int64_t D, int64_t nRot, float base,
-                       float eps) {
+hipError_t updatePools(hipStream_t s, const PagedRows &raw,
+                       const PagedRows &pooled, const float *w,
+                       const int64_t *pos, int64_t T, int64_t kpool, int64_t D,
+                       int64_t nRot, float base, float eps) {
   if (D > 1024)
     return hipErrorInvalidValue;
   const int threads = static_cast<int>(ceilDiv(D, 64) * 64);
   (void)hipGetLastError();
   hipLaunchKernelGGL(updatePoolsKernel,
                      dim3(static_cast<unsigned>(T / kpool + 2)), dim3(threads),
-                     D * sizeof(float), s, raw, static_cast<__half *>(pooled), w,
-                     pos, T, kpool, D, nRot, base, eps);
+                     D * sizeof(float), s, raw, pooled, w, pos, T, kpool, D,
+                     nRot, base, eps);
   return hipGetLastError();
 }
 
-hipError_t scorePools(hipStream_t s, const void *q, const void *pooled,
+hipError_t scorePools(hipStream_t s, const void *q, const PagedRows &pooled,
                       float *scores, int64_t ld, const int64_t *pos, int64_t T,
                       int64_t H, int64_t D, int64_t kpool, int64_t maxPools) {
   if (D != 128 || maxPools <= 0)
     return maxPools <= 0 ? hipSuccess : hipErrorInvalidValue;
   const __half *q16 = static_cast<const __half *>(q);
-  const __half *pooled16 = static_cast<const __half *>(pooled);
+  // A block's pools are read from one page.
+  const int64_t pagePools = int64_t{1} << pooled.shift;
   (void)hipGetLastError();
   if (useWmma() && H == 4) {
+    if (pagePools % kScoreSegment != 0)
+      return hipErrorInvalidValue;
     const dim3 grid(static_cast<unsigned>(ceilDiv(maxPools, kScoreSegment)),
                     static_cast<unsigned>(ceilDiv(T, 8)));
-    hipLaunchKernelGGL(scorePoolsWmmaKernel, grid, dim3(32), 0, s, q16,
-                       pooled16, scores, ld, pos, T, kpool);
+    hipLaunchKernelGGL(scorePoolsWmmaKernel, grid, dim3(32), 0, s, q16, pooled,
+                       scores, ld, pos, T, kpool);
     return hipGetLastError();
   }
+  if (pagePools % kScorePools != 0)
+    return hipErrorInvalidValue;
   const size_t lds = (kScoreTokens * H * D + kScorePools * (D + 1)) * sizeof(float);
   const dim3 grid(static_cast<unsigned>(ceilDiv(maxPools, kScorePools)),
                   static_cast<unsigned>(ceilDiv(T, kScoreTokens)));
   hipLaunchKernelGGL(scorePoolsKernel<128>, grid, dim3(256), lds, s, q16,
-                     pooled16, scores, ld, pos, T, H, kpool);
+                     pooled, scores, ld, pos, T, H, kpool);
   return hipGetLastError();
 }
 

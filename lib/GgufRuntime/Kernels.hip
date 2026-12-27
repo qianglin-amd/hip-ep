@@ -6,6 +6,7 @@
 #include "Kernels.h"
 
 #include "GgufFile.h"
+#include "KvPageRows.h"
 #include "StepWeights.h"
 
 #include <hip/hip_bf16.h>
@@ -1095,9 +1096,9 @@ __global__ void gatedRmsNormKernel(const void *x, bool xF16, const void *z,
 
 __global__ void headNormRopeKernel(const float *src, int64_t srcTokenStride,
                                    int64_t srcHeadStride, const float *w,
-                                   void *dst, bool dstF16, bool dstAtPos,
-                                   int64_t dstTokenStride, int64_t H,
-                                   int64_t D, int64_t nRot,
+                                   void *dst, PagedRows pages, bool dstF16,
+                                   bool dstAtPos, int64_t dstTokenStride,
+                                   int64_t H, int64_t D, int64_t nRot,
                                    const int64_t *posPtr, float base,
                                    float eps) {
   extern __shared__ float vals[];
@@ -1121,6 +1122,11 @@ __global__ void headNormRopeKernel(const float *src, int64_t srcTokenStride,
   const int64_t half = nRot / 2;
   const float pos = static_cast<float>(pos0 + t);
   const float thetaScale = powf(base, -2.0f / static_cast<float>(nRot));
+  // The row's place: in dst, or in the page of a paged cache that holds it.
+  const int64_t rowBytes = dstTokenStride * (dstF16 ? 2 : 4);
+  uint8_t *const rowAt = pages.table
+                             ? pagedRow(pages, row, rowBytes)
+                             : static_cast<uint8_t *>(dst) + row * rowBytes;
   for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
     float y = vals[d];
     if (d < nRot) {
@@ -1130,11 +1136,11 @@ __global__ void headNormRopeKernel(const float *src, int64_t srcTokenStride,
       const float x0 = vals[i], x1 = vals[i + half];
       y = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
     }
-    const int64_t o = row * dstTokenStride + h * D + d;
+    const int64_t o = h * D + d;
     if (dstF16)
-      static_cast<__half *>(dst)[o] = __float2half(y);
+      reinterpret_cast<__half *>(rowAt)[o] = __float2half(y);
     else
-      static_cast<float *>(dst)[o] = y;
+      reinterpret_cast<float *>(rowAt)[o] = y;
   }
 }
 
@@ -1502,13 +1508,16 @@ hipError_t headNormRope(hipStream_t s, const float *src, int64_t srcTokenStride,
                         int64_t srcHeadStride, const float *w, void *dst,
                         bool dstF16, bool dstAtPos, int64_t dstTokenStride,
                         int64_t T, int64_t H, int64_t D, int64_t nRot,
-                        const int64_t *pos, float base, float eps) {
+                        const int64_t *pos, float base, float eps,
+                        const PagedRows *pages) {
+  if (pages && (!dstAtPos || dst))
+    return hipErrorInvalidValue;
   (void)hipGetLastError();
   hipLaunchKernelGGL(headNormRopeKernel,
                      dim3(static_cast<unsigned>(T), static_cast<unsigned>(H)),
                      dim3(kBlock), D * sizeof(float), s, src, srcTokenStride,
-                     srcHeadStride, w, dst, dstF16, dstAtPos, dstTokenStride, H,
-                     D, nRot, pos, base, eps);
+                     srcHeadStride, w, dst, pages ? *pages : PagedRows{}, dstF16,
+                     dstAtPos, dstTokenStride, H, D, nRot, pos, base, eps);
   return launched();
 }
 

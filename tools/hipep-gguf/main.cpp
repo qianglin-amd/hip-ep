@@ -121,6 +121,11 @@ void usage() {
       "sketch\n"
       "  --check          bench: compare with decoding a token at a time from\n"
       "                   each step's logits\n"
+      "the caches:\n"
+      "  -c N             tokens the context holds at most; its caches are\n"
+      "                   mapped a page at a time as the sequence grows\n"
+      "  --kv-page N      tokens a page holds: a power of two, 4096 or more\n"
+      "                   (4096)\n"
       "a step without drafts:\n"
       "  --pick-exact     its pick by a pass over the output head, not the\n"
       "                   head's sketch\n"
@@ -165,8 +170,18 @@ EngineOptions engineOptions(const Args &a, const Dflash2Model *drafter,
   o.headSketch = !a.options.count("pick-exact");
   // A round's pass runs up to draft tokens past the ones it keeps.
   o.context = std::max(a.getInt("c", 4096), minContext + 2 * (o.draft + 1));
+  o.pageTokens = a.getInt("kv-page", 0);
   o.maxBatch = a.getInt("b", 512);
   return o;
+}
+
+void printPageUse(const Qwen4Engine &engine) {
+  const Qwen4Engine::PageUse u = engine.pageUse();
+  std::fprintf(stderr,
+               "cache pages: %lld of %lld mapped, %lld tokens and %.1f MiB a "
+               "page\n",
+               (long long)u.mapped, (long long)u.most, (long long)u.positions,
+               static_cast<double>(u.bytes) / (1 << 20));
 }
 
 void printHeadStats(const HeadStats &s) {
@@ -523,6 +538,7 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
     s.draftWhole -= headBefore.draftWhole;
     printHeadStats(s);
   }
+  printPageUse(engine);
   if (check) {
     int64_t same = 0;
     while (same < n && drafted[same] == plain[same])
@@ -637,6 +653,7 @@ int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
     printDraftStats(engine.draftStats(), static_cast<int64_t>(out.size()) - 1);
   else
     printHeadStats(engine.headStats());
+  printPageUse(engine);
   return 0;
 }
 
