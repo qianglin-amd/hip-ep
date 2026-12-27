@@ -5,6 +5,8 @@
 
 #include "Draft.h"
 
+#include "StepWeights.h"
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -105,8 +107,7 @@ __global__ void sketchQ8_0Kernel(const uint8_t *head, uint32_t *bits,
       word |= static_cast<uint32_t>(q >= 0) << i;
       magnitude += q < 0 ? -q : q;
     }
-    bits[(row / kScreenTile * blocks + b) * kScreenTile + row % kScreenTile] =
-        word;
+    bits[row * blocks + b] = word;
     sum += __half2float(__ushort_as_half(h[0])) * static_cast<float>(magnitude);
   }
   sum = rowSum(sum, shared);
@@ -166,6 +167,30 @@ __global__ void signPlanesKernel(const float *x, uint32_t *planes, int64_t E) {
     planes[(kScreenPlanes + 1) * words] = sums[0];
 }
 
+// Loads of four words that a thread issues at once.
+constexpr int kScreenLoads = 16;
+
+// What four words of a token's sketch, from word w on, add to count: per
+// bit of the magnitudes, the values whose sign is the weight's.
+__device__ __forceinline__ void countWords(const step::Word4 &held,
+                                           const uint32_t *planes,
+                                           int64_t words, int64_t w,
+                                           int *count) {
+  const step::Word4 agree = ~(held ^ step::loadWord4(planes + w));
+  if (kScreenPlanes == 0) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      count[0] += __popc(agree[j]);
+  }
+#pragma unroll
+  for (int b = 0; b < kScreenPlanes; ++b) {
+    const step::Word4 plane = step::loadWord4(planes + (b + 1) * words + w);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      count[b] += __popc(agree[j] & plane[j]);
+  }
+}
+
 // A block a tile, a thread a token of it: its score, then the best of each
 // kScreenRows tokens (the first of equals). A weight's sign times a value is
 // the value's magnitude where the two signs agree and its negative where
@@ -177,10 +202,21 @@ __global__ void screenKernel(const uint32_t *bits, const float *scale,
   const int lane = threadIdx.x;
   const int64_t words = E / 32;
   const int64_t row = static_cast<int64_t>(blockIdx.x) * kScreenTile + lane;
-  const uint32_t *tile = bits + blockIdx.x * words * kScreenTile + lane;
+  // The last tile's threads past the vocabulary read its last token's words.
+  const uint32_t *own = bits + (row < V ? row : V - 1) * words;
   int count[kScreenPlanes + 1] = {};
-  for (int64_t w = 0; w < words; ++w) {
-    const uint32_t agree = ~(tile[w * kScreenTile] ^ planes[w]);
+  int64_t w = 0;
+  for (; w + 4 * kScreenLoads <= words; w += 4 * kScreenLoads) {
+    step::Word4 held[kScreenLoads];
+#pragma unroll
+    for (int i = 0; i < kScreenLoads; ++i)
+      held[i] = step::loadWord4(own + w + 4 * i);
+#pragma unroll
+    for (int i = 0; i < kScreenLoads; ++i)
+      countWords(held[i], planes, words, w + 4 * i, count);
+  }
+  for (; w < words; ++w) {
+    const uint32_t agree = ~(own[w] ^ planes[w]);
     if (kScreenPlanes == 0)
       count[0] += __popc(agree);
 #pragma unroll

@@ -35,13 +35,12 @@ constexpr int64_t kScreenRows = 16;
 inline int64_t screenCandidates(int64_t V) {
   return (V + kScreenRows - 1) / kScreenRows;
 }
-// The sketch's bits are held a tile of kScreenTile tokens at a time, a word
-// of each token after the same word of the one before it: a tile's threads,
-// a token each, then read neighbouring words as they walk their rows.
+// The sketch's bits are held a token after another. A block scores a tile of
+// kScreenTile tokens, a token a thread, which issues the loads of its
+// token's words together: the sketch is all a draft's screen reads, and the
+// device delivers it fastest as a run of memory a tile, asked for at once.
 constexpr int64_t kScreenTile = 64;
-inline int64_t screenBitWords(int64_t V, int64_t E) {
-  return (V + kScreenTile - 1) / kScreenTile * kScreenTile * (E / 32);
-}
+inline int64_t screenBitWords(int64_t V, int64_t E) { return V * (E / 32); }
 // The row a sketch is held against, as bits too: its signs, then each bit of
 // its magnitudes in kScreenPlanes bits (none: the signs alone), so a token's
 // score is a few population counts a word of its sketch.

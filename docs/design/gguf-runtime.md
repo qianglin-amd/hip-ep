@@ -412,6 +412,9 @@ Two things keep a draft cheap beside the pass it saves:
   so a token's score is a few population counts a word; the best of every 16
   consecutive tokens are then scored exactly against their own rows of the
   head, and the pick and its probability are those of that subset. The
+  sketch is all the screen reads, so it is read as a step reads a weight
+  ([The few rows of a step](#the-few-rows-of-a-step)): a token's words lie
+  together and its thread issues their loads at once. The
   sketch misses the head's own pick mostly where the block is unsure, which
   are the drafts the gate below drops. A narrower sketch (fewer of a token's
   words) loses more drafts than it saves time.
