@@ -76,13 +76,13 @@ void Qwen4Engine::setUpDrafts() {
   if (!options_.draftScreen || head.type != kQ8_0 || E % 32 != 0 || E > 8192)
     return;
   const int64_t bitWords = draft::screenBitWords(V, E);
-  headBits_ = alloc<uint32_t>(bitWords);
-  HIPEP_HIP(hipMemset(headBits_, 0, bitWords * sizeof(uint32_t)));
+  headBits_ = alloc<uint32_t>(bitWords); // the sketch writes every word
   headScale_ = alloc<float>(V);
   signPlanes_ = alloc<uint32_t>(draft::screenPlaneWords(E));
   const int64_t candidates = draft::screenCandidates(V);
   candidates_ = alloc<int32_t>(candidates);
-  HIPEP_HIP(hipMemset(candidates_, 0, candidates * sizeof(int32_t)));
+  HIPEP_HIP(
+      hipMemsetAsync(candidates_, 0, candidates * sizeof(int32_t), stream_));
   HIPEP_HIP(draft::sketchQ8_0(stream_, head.data, headBits_, headScale_, V, E));
   HIPEP_HIP(hipStreamSynchronize(stream_));
 }

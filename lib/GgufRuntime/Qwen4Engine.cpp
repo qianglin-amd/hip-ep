@@ -386,7 +386,11 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   picked_ = alloc<head::Pick>(2);
   stagePicked_ = allocPinned<head::Pick>(2);
   late_ = reinterpret_cast<int32_t *>(picked_ + 1);
-  HIPEP_HIP(hipMemset(picked_, 0, 2 * sizeof(head::Pick)));
+  // In the stream's order, as every fill of the engine's is: the stream does
+  // not wait for the null stream, and a fill queued there (hipMemset's) is
+  // not waited for either - it lands when the null stream is next waited
+  // for, on what the stream has written by then.
+  HIPEP_HIP(hipMemsetAsync(picked_, 0, 2 * sizeof(head::Pick), stream_));
   std::memset(stagePicked_, 0, 2 * sizeof(head::Pick));
   if (draft_ > 0)
     setUpDrafts();

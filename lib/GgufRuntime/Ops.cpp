@@ -24,7 +24,9 @@ Ops::Ops(hipStream_t stream, int64_t maxRows, int64_t maxK)
   HIPEP_HIP(hipMalloc(&q8_, q8Bytes_));
   HIPEP_HIP(hipMalloc(&mmq_, mmqBytes_));
   HIPEP_HIP(hipMalloc(&errorFlag_, sizeof(int)));
-  HIPEP_HIP(hipMemset(errorFlag_, 0, sizeof(int)));
+  // On the stream whose kernels raise it: a fill on the null stream is not
+  // in that stream's order.
+  HIPEP_HIP(hipMemsetAsync(errorFlag_, 0, sizeof(int), stream_));
 }
 
 Ops::~Ops() {
