@@ -391,6 +391,10 @@ every weight once, in place, F32 rows against it as they are:
     pass takes the smallest that holds it, since a wave with fewer
     registers leaves room for more waves; which of them take two weight
     rows (those of two rows, and of five and more) is what was measured.
+    The product that is added to terms (the shared expert's, to the routed
+    experts' parts) is a kernel of its own (`Terms`): one that could add
+    them takes 3 to 10 % longer over five rows and more of a large weight
+    even when it is given none.
 
   The mixer's low-rank product of a few rows (`hcDownRowsKernel`) is built
   the same way.

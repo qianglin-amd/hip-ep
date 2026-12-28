@@ -22,8 +22,9 @@ constexpr int kMaxRows = static_cast<int>(kRows);
 // the group. The first row of the pass is loaded with the weights; MaxRows
 // bounds T, and a step of one token does not carry the registers of eight.
 // With `bases` terms [T, bases, N], a row's output is their sum, first to
-// last, plus gain [T] times its product.
-template <typename Values, int MaxRows, int Group>
+// last, plus gain [T] times its product: Terms, since a kernel that could
+// add terms is slower at five rows and more even when it has none to add.
+template <typename Values, int MaxRows, int Group, bool Terms>
 __global__ void productKernel(const float *x, const uint8_t *w, float *out,
                               int64_t T, int64_t N, int64_t K, int perRow,
                               const float *base, int bases,
@@ -52,7 +53,7 @@ __global__ void productKernel(const float *x, const uint8_t *w, float *out,
       if (j >= held.rows || m >= T || n + r >= N)
         continue;
       float v = acc[r][j];
-      if (bases > 0) {
+      if (Terms) {
         const float *terms =
             base + (static_cast<int64_t>(m) * bases) * N + n + r;
         float sum = terms[0];
@@ -139,7 +140,7 @@ dim3 gridFor(int64_t N, int perRow, int group = 1) {
   return dim3(static_cast<unsigned>((N + rows - 1) / rows));
 }
 
-template <typename Values>
+template <typename Values, bool Terms>
 void launchProduct(hipStream_t s, const float *x, const void *w, float *out,
                    int64_t T, int64_t N, int64_t K, const float *base,
                    int bases, const float *gain) {
@@ -150,21 +151,31 @@ void launchProduct(hipStream_t s, const float *x, const void *w, float *out,
   // thread where the rows' loads outweigh those registers: measured, with
   // two rows of the pass, and with five and more.
   if (T == 1)
-    hipLaunchKernelGGL((productKernel<Values, 1, 1>), gridFor(N, perRow),
-                       dim3(kBlock), 0, s, x, weight, out, T, N, K, perRow,
-                       base, bases, gain);
+    hipLaunchKernelGGL((productKernel<Values, 1, 1, Terms>),
+                       gridFor(N, perRow), dim3(kBlock), 0, s, x, weight, out,
+                       T, N, K, perRow, base, bases, gain);
   else if (T == 2)
-    hipLaunchKernelGGL((productKernel<Values, 2, 2>), gridFor(N, perRow, 2),
-                       dim3(kBlock), 0, s, x, weight, out, T, N, K, perRow,
-                       base, bases, gain);
-  else if (T <= 4)
-    hipLaunchKernelGGL((productKernel<Values, 4, 1>), gridFor(N, perRow),
-                       dim3(kBlock), 0, s, x, weight, out, T, N, K, perRow,
-                       base, bases, gain);
-  else
-    hipLaunchKernelGGL((productKernel<Values, kMaxRows, 2>),
+    hipLaunchKernelGGL((productKernel<Values, 2, 2, Terms>),
                        gridFor(N, perRow, 2), dim3(kBlock), 0, s, x, weight,
                        out, T, N, K, perRow, base, bases, gain);
+  else if (T <= 4)
+    hipLaunchKernelGGL((productKernel<Values, 4, 1, Terms>),
+                       gridFor(N, perRow), dim3(kBlock), 0, s, x, weight, out,
+                       T, N, K, perRow, base, bases, gain);
+  else
+    hipLaunchKernelGGL((productKernel<Values, kMaxRows, 2, Terms>),
+                       gridFor(N, perRow, 2), dim3(kBlock), 0, s, x, weight,
+                       out, T, N, K, perRow, base, bases, gain);
+}
+
+template <typename Values>
+void launchProduct(hipStream_t s, const float *x, const void *w, float *out,
+                   int64_t T, int64_t N, int64_t K, const float *base,
+                   int bases, const float *gain) {
+  if (bases > 0)
+    launchProduct<Values, true>(s, x, w, out, T, N, K, base, bases, gain);
+  else
+    launchProduct<Values, false>(s, x, w, out, T, N, K, base, bases, gain);
 }
 
 template <typename Values>
