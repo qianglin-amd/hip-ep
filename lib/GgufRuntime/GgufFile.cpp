@@ -78,12 +78,16 @@ const TypeTraits kTraits[] = {
     /* 30 */ {"bf16", 1, 2},
 };
 const TypeTraits kMxfp4Traits = {"mxfp4", 32, 17};
+// A row's bytes are those of its blocks.
+const TypeTraits kQ8_0RowsTraits = {"q8_0 (rows first)", 32, 34};
 
 } // namespace
 
 const TypeTraits *typeTraits(uint32_t type) {
   if (type == kMXFP4)
     return &kMxfp4Traits;
+  if (type == kQ8_0Rows)
+    return &kQ8_0RowsTraits;
   if (type >= sizeof(kTraits) / sizeof(kTraits[0]) || !kTraits[type].name)
     return nullptr;
   return &kTraits[type];

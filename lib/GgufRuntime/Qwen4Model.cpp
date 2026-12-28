@@ -5,7 +5,9 @@
 
 #include "Qwen4Model.h"
 
+#include "Dense.h"
 #include "HipCheck.h"
+#include "Step.h"
 
 #include <hip/hip_runtime.h>
 
@@ -154,6 +156,35 @@ void packBf16(Tensor &t) {
   HIPEP_HIP(hipMemcpy(data, high.data(), n * 2, hipMemcpyHostToDevice));
   t.type = kBF16;
   t.bytes = n * 2;
+}
+
+// A Q8_0 weight becomes rows of values first (kQ8_0Rows) where it lies: a
+// row's K values, then its K / 32 scales - the bytes its blocks had. What
+// reads a row 32 or 64 values a thread then loads them from one line of the
+// cache, and the scales of a wave's threads from one more; a block's 34
+// bytes straddle two lines as often as not. Only the projections that the
+// products of Step.h and Dense.h read, and only where both do: nothing else
+// reads the type.
+void rowsFirst(Tensor &t) {
+  if (!t || t.type != kQ8_0 || !step::reads(kQ8_0Rows, t.ne[0]) ||
+      !dense::reads(kQ8_0Rows, t.ne[0]))
+    return;
+  const uint64_t blocks = static_cast<uint64_t>(t.ne[0]) / 32;
+  const uint64_t rowBytes = blocks * 34;
+  const uint64_t rows = t.bytes / rowBytes;
+  std::vector<uint8_t> data(rows * rowBytes), row(rowBytes);
+  uint8_t *base = static_cast<uint8_t *>(const_cast<void *>(t.data));
+  HIPEP_HIP(hipMemcpy(data.data(), base, data.size(), hipMemcpyDeviceToHost));
+  for (uint64_t n = 0; n < rows; ++n) {
+    uint8_t *r = data.data() + n * rowBytes;
+    for (uint64_t b = 0; b < blocks; ++b) {
+      std::memcpy(row.data() + 32 * b, r + 34 * b + 2, 32);
+      std::memcpy(row.data() + 32 * blocks + 2 * b, r + 34 * b, 2);
+    }
+    std::memcpy(r, row.data(), rowBytes);
+  }
+  HIPEP_HIP(hipMemcpy(base, data.data(), data.size(), hipMemcpyHostToDevice));
+  t.type = kQ8_0Rows;
 }
 
 } // namespace
@@ -398,6 +429,11 @@ void Qwen4Model::bindBlock(Qwen4Layer &L, int64_t il) {
     permuteRowHeads(L.ssmALog, 4, 0, Hv, 1, Hk, Hv);
     permuteColumnHeads(L.ssmOut, Hv, D, Hk, Hv);
   }
+
+  // The projections of the layer's input and output, in the layout the
+  // passes' products read fastest.
+  for (Tensor *t : {&L.qkvGate, &L.ssmOut, &L.wq, &L.wk, &L.wv, &L.wo})
+    rowsFirst(*t);
 
   // The convolution kernels run in F32: a narrower file type is widened once.
   for (Tensor *t : {&L.conv1d, &L.pleConv1d}) {

@@ -89,11 +89,12 @@ __device__ __forceinline__ Half16 codeValues(const uint32_t codes[4],
   return v - static_cast<_Float16>(1024.0f + zero);
 }
 
-// A decoder reads one weight row a lane at a time. `Head` is what a 256-value
-// block's values share, `Raw` the packed bytes of stage `stage` of the row
-// (64 values; stage & 3 within its block), and decode() the sixteen values
-// 16 kk.. of stage p of a block, p and kk compile-time constants where it is
-// called.
+// A decoder reads one weight row a lane at a time. `Head` is what the values
+// of 256-value block `b` of the row share, `Raw` the packed bytes of stage
+// `stage` of the row (64 values; stage & 3 within its block), and decode()
+// the sixteen values 16 kk.. of stage p of a block, p and kk compile-time
+// constants where it is called. head() and load() are also given the row's
+// K.
 
 // The block's rows against one weight row a lane: acc[f]'s element i becomes
 // row 16 f + 2 i + half times the weight row at `wrow`. rowAt(r) is row r's K
@@ -152,12 +153,12 @@ panelProduct(_Float16 (*panel)[kRows][kStage], const RowAt &rowAt, int live,
   for (int f = 0; f < 8; ++f)
     acc[f] = Float8{};
   fetch(0);
-  typename Dec::Raw wNext = Dec::load(wrow, 0);
-  typename Dec::Head hNext = Dec::head(wrow);
+  typename Dec::Raw wNext = Dec::load(wrow, 0, K);
+  typename Dec::Head hNext = Dec::head(wrow, 0, K);
   for (int b = 0; b < blocks; ++b) {
     const typename Dec::Head hd = hNext;
     if (b + 1 < blocks)
-      hNext = Dec::head(wrow + (b + 1) * Dec::kBlockBytes);
+      hNext = Dec::head(wrow, b + 1, K);
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
       const int stage = 4 * b + p;
@@ -165,7 +166,7 @@ panelProduct(_Float16 (*panel)[kRows][kStage], const RowAt &rowAt, int live,
       const typename Dec::Raw wCur = wNext;
       if (stage + 1 < stages) {
         fetch(stage + 1);
-        wNext = Dec::load(wrow, stage + 1);
+        wNext = Dec::load(wrow, stage + 1, K);
       }
       HIPDNN_LDS_BARRIER();
       if (multiply) {

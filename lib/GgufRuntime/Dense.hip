@@ -30,8 +30,11 @@ struct Q80 {
     uint32_t q[16];
     uint32_t d; // the first block's scale, then the second's
   };
-  static __device__ __forceinline__ Head head(const uint8_t *) { return {}; }
-  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+  static __device__ __forceinline__ Head head(const uint8_t *, int, int) {
+    return {};
+  }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
     const uint8_t *block = row + stage * 68;
     Raw r;
 #pragma unroll
@@ -52,13 +55,54 @@ struct Q80 {
   }
 };
 
+// Q8_0 whose row is its K values and then its K / 32 scales (kQ8_0Rows): a
+// stage's 64 values are 64 bytes at a 64-byte place of the row. The scales
+// are loaded a block at a time, as a K-quant's head is: loaded with each
+// stage they are a second place of the row that every stage returns to,
+// which a product whose weight streams from memory pays a fifth more for.
+struct Q80Rows {
+  static constexpr int kBlockBytes = Q80::kBlockBytes;
+  struct Head {
+    uint32_t d[4]; // a stage's two scales a word
+  };
+  struct Raw {
+    uint32_t q[16];
+  };
+  static __device__ __forceinline__ Head head(const uint8_t *row, int b,
+                                              int K) {
+    Head h;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      h.d[i] = loadWord(row + K + 16 * b + 4 * i);
+    return h;
+  }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
+    Raw r;
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+      r.q[i] = loadWord(row + stage * 64 + 4 * i);
+    return r;
+  }
+  static __device__ __forceinline__ Half16 decode(const Head &h, const Raw &r,
+                                                  int p, int kk) {
+    uint32_t c[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      c[i] = r.q[4 * kk + i] ^ 0x80808080u; // the byte plus 128
+    return codeValues(c, 128.0f) * halfOf(h.d[p] >> (16 * (kk / 2)));
+  }
+};
+
 // Unquantized weights become binary16 as they are loaded: a stage's 64 values.
 struct Unpacked {
   struct Head {};
   struct Raw {
     Half16 v[4];
   };
-  static __device__ __forceinline__ Head head(const uint8_t *) { return {}; }
+  static __device__ __forceinline__ Head head(const uint8_t *, int, int) {
+    return {};
+  }
   static __device__ __forceinline__ Half16 decode(const Head &, const Raw &r,
                                                   int, int kk) {
     return r.v[kk];
@@ -67,7 +111,8 @@ struct Unpacked {
 
 struct F32 : Unpacked {
   static constexpr int kBlockBytes = 256 * 4;
-  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
     Raw r;
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
@@ -84,7 +129,8 @@ struct F32 : Unpacked {
 // BF16: the high half of a binary32 value.
 struct Bf16 : Unpacked {
   static constexpr int kBlockBytes = 256 * 2;
-  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
     Raw r;
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
@@ -473,8 +519,9 @@ void launchSwiglu(hipStream_t s, const void *act, const void *gate,
 
 bool reads(uint32_t wType, int64_t K) {
   return wmma::device() &&
-         (wType == kQ8_0 || wType == kF32 || wType == kBF16) && K > 0 &&
-         K % 256 == 0;
+         (wType == kQ8_0 || wType == kQ8_0Rows || wType == kF32 ||
+          wType == kBF16) &&
+         K > 0 && K % 256 == 0;
 }
 
 bool mixes(int64_t hc, int64_t E, int64_t lowRank) {
@@ -491,6 +538,8 @@ hipError_t product(hipStream_t s, const void *act, const void *w,
   (void)hipGetLastError();
   if (wType == kQ8_0)
     launchProduct<Q80>(s, act, w, out, outHalf, T, N, K);
+  else if (wType == kQ8_0Rows)
+    launchProduct<Q80Rows>(s, act, w, out, outHalf, T, N, K);
   else if (wType == kF32)
     launchProduct<F32>(s, act, w, out, outHalf, T, N, K);
   else
@@ -506,6 +555,8 @@ hipError_t swiglu(hipStream_t s, const void *act, const void *gate,
   (void)hipGetLastError();
   if (wType == kQ8_0)
     launchSwiglu<Q80>(s, act, gate, up, hidden, T, F, K);
+  else if (wType == kQ8_0Rows)
+    launchSwiglu<Q80Rows>(s, act, gate, up, hidden, T, F, K);
   else if (wType == kF32)
     launchSwiglu<F32>(s, act, gate, up, hidden, T, F, K);
   else

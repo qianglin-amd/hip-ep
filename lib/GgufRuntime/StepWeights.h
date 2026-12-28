@@ -34,9 +34,15 @@ __device__ __forceinline__ Word4 loadWord4(const void *p) {
   return v;
 }
 
+// Each format: the bytes a thread's kValues take (kBytes), at(): what the
+// thread at place b of the perRow threads of row n of w loads, and decode().
+
 // Q8_0: blocks of an F16 scale, then 32 int8 values, 34 bytes 2-aligned.
 struct Q8_0Values {
   static constexpr int kBytes = 34;
+  // Whether a pass of three or four rows takes two weight rows a thread
+  // (Step.hip's launchProduct): measured.
+  static constexpr bool kPairsOfFour = false;
   struct Raw {
     Word4 lo, hi;
     uint16_t d;
@@ -47,6 +53,10 @@ struct Q8_0Values {
     r.lo = loadWord4(p + 2);
     r.hi = loadWord4(p + 18);
     return r;
+  }
+  __device__ static __forceinline__ Raw at(const uint8_t *w, int64_t n,
+                                           int perRow, int b) {
+    return fetch(w + (n * perRow + b) * kBytes);
   }
   // v [kValues]; returns what their sum of products is then scaled by.
   __device__ static __forceinline__ float decode(const Raw &r, float *v) {
@@ -64,9 +74,32 @@ struct Q8_0Values {
   }
 };
 
+// Q8_0 whose row is its K values and then its K / 32 scales (kQ8_0Rows): a
+// row's bytes are those of its blocks, and a thread's 32 values lie at a
+// 32-byte place of the row, within one line of the cache, where a block's
+// straddle two as often as not. The values and the sums are Q8_0's.
+struct Q8_0RowValues {
+  static constexpr int kBytes = Q8_0Values::kBytes;
+  static constexpr bool kPairsOfFour = true;
+  using Raw = Q8_0Values::Raw;
+  __device__ static __forceinline__ Raw at(const uint8_t *w, int64_t n,
+                                           int perRow, int b) {
+    const uint8_t *row = w + n * perRow * kBytes;
+    Raw r;
+    __builtin_memcpy(&r.d, row + kValues * perRow + 2 * b, sizeof(r.d));
+    r.lo = loadWord4(row + kValues * b);
+    r.hi = loadWord4(row + kValues * b + 16);
+    return r;
+  }
+  __device__ static __forceinline__ float decode(const Raw &r, float *v) {
+    return Q8_0Values::decode(r, v);
+  }
+};
+
 // F16 and BF16: 32 values in 64 bytes.
 struct F16Values {
   static constexpr int kBytes = 64;
+  static constexpr bool kPairsOfFour = false;
   struct Raw {
     Word4 w[4];
   };
@@ -76,6 +109,10 @@ struct F16Values {
     for (int i = 0; i < 4; ++i)
       r.w[i] = loadWord4(p + 16 * i);
     return r;
+  }
+  __device__ static __forceinline__ Raw at(const uint8_t *w, int64_t n,
+                                           int perRow, int b) {
+    return fetch(w + (n * perRow + b) * kBytes);
   }
   __device__ static __forceinline__ float decode(const Raw &r, float *v) {
 #pragma unroll
@@ -94,9 +131,14 @@ struct F16Values {
 
 struct BF16Values {
   static constexpr int kBytes = 64;
+  static constexpr bool kPairsOfFour = false;
   using Raw = F16Values::Raw;
   __device__ static __forceinline__ Raw fetch(const uint8_t *p) {
     return F16Values::fetch(p);
+  }
+  __device__ static __forceinline__ Raw at(const uint8_t *w, int64_t n,
+                                           int perRow, int b) {
+    return F16Values::at(w, n, perRow, b);
   }
   __device__ static __forceinline__ float decode(const Raw &r, float *v) {
 #pragma unroll
@@ -114,6 +156,7 @@ struct BF16Values {
 // F32: 32 values in 128 bytes.
 struct F32Values {
   static constexpr int kBytes = 128;
+  static constexpr bool kPairsOfFour = false;
   struct Raw {
     Word4 w[8];
   };
@@ -123,6 +166,10 @@ struct F32Values {
     for (int i = 0; i < 8; ++i)
       r.w[i] = loadWord4(p + 16 * i);
     return r;
+  }
+  __device__ static __forceinline__ Raw at(const uint8_t *w, int64_t n,
+                                           int perRow, int b) {
+    return fetch(w + (n * perRow + b) * kBytes);
   }
   __device__ static __forceinline__ float decode(const Raw &r, float *v) {
 #pragma unroll
@@ -167,8 +214,7 @@ template <typename Values, int MaxRows>
 __device__ __forceinline__ void productPart(const float *x, const uint8_t *w,
                                             int64_t T, int64_t n, int64_t K,
                                             int perRow, int b, float *acc) {
-  const typename Values::Raw raw =
-      Values::fetch(w + (n * perRow + b) * Values::kBytes);
+  const typename Values::Raw raw = Values::at(w, n, perRow, b);
   const Row first = fetchRow(x + b * kValues);
   float v[kValues];
   const float scale = Values::decode(raw, v);
@@ -190,7 +236,7 @@ productParts(const float *x, const uint8_t *w, int64_t T, int64_t n, int64_t N,
 #pragma unroll
   for (int r = 0; r < Group; ++r) {
     const int64_t row = n + r < N ? n + r : N - 1;
-    raw[r] = Values::fetch(w + (row * perRow + b) * Values::kBytes);
+    raw[r] = Values::at(w, row, perRow, b);
   }
   const Row first = fetchRow(x + b * kValues);
   float v[Group][kValues], scale[Group];
@@ -214,9 +260,8 @@ template <typename Values, int MaxRows>
 __device__ __forceinline__ void
 swigluPart(const float *x, const uint8_t *gate, const uint8_t *up, int64_t T,
            int64_t n, int64_t K, int perRow, int b, float *g, float *u) {
-  const int64_t at = (n * perRow + b) * Values::kBytes;
-  const typename Values::Raw rawGate = Values::fetch(gate + at);
-  const typename Values::Raw rawUp = Values::fetch(up + at);
+  const typename Values::Raw rawGate = Values::at(gate, n, perRow, b);
+  const typename Values::Raw rawUp = Values::at(up, n, perRow, b);
   const Row first = fetchRow(x + b * kValues);
   float vg[kValues], vu[kValues];
   const float scaleGate = Values::decode(rawGate, vg);

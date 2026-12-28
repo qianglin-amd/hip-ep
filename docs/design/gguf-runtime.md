@@ -135,6 +135,19 @@ read best (`Qwen4Model::bindBlock`):
   BF16 and stored wide is. The values are the same, so every product is bit
   for bit what it was, in half the bytes: a megabyte less of a layer's
   weights for a pass to read.
+- The large Q8_0 projections - the delta rule's `attn_qkv_gate` and
+  `ssm_out`, attention's `attn_q`, `attn_k`, `attn_v` and `attn_output` -
+  are re-laid row by row (`rowsFirst`, `kQ8_0Rows`). GGUF keeps a row as
+  34-byte blocks, a scale and its 32 values; re-laid, a row is all its
+  values and then all its scales, in the same bytes at the same place. The
+  32 values a step's thread holds are then 32 bytes at a 32-byte place of
+  the row, and the 64 of a prefill stage 64 at a 64-byte place, where a
+  block's lie two bytes past a multiple of 34. The values and their order
+  are the same, so every product is bit for bit what it was. Only the
+  steps' products and the dense products of many tokens read the layout;
+  the K-quant kernels do not, so a product of 9 to 31 rows of such a weight
+  is the steps', eight rows at a time. The smaller Q8_0 weights (the
+  mixers', the shared expert's) gain nothing from it and stay as they are.
 
 ## The forward pass
 
@@ -326,6 +339,16 @@ stage that follows a large write pays for evicting it. So:
 - The head computes logits 512 rows at a time, and the dense attention's
   mask holds only the rows that kernel can be asked for, so neither grows
   with the micro-batch.
+- A re-laid Q8_0 row (`Q80Rows`, see
+  [Weights prepared at load](#weights-prepared-at-load)) gives a stage its
+  64 values as one run of 64 bytes, and the projections' products of
+  thousands of rows take 5 to 11 % less than over GGUF's blocks. Its
+  scales are loaded a block of 256 values at a time, ahead of the block,
+  as a K-quant's are. Loaded a stage at a time they are a second place of
+  every weight row that each stage returns to, and a product whose weight
+  streams from memory - a short prompt's `attn_qkv_gate`, whose rows are
+  near - then takes a fifth longer than over blocks; loaded a block at a
+  time it is within 4 % of that and the other projections are ahead.
 
 ### Sparse attention kernels
 
@@ -395,6 +418,15 @@ every weight once, in place, F32 rows against it as they are:
     experts' parts) is a kernel of its own (`Terms`): one that could add
     them takes 3 to 10 % longer over five rows and more of a large weight
     even when it is given none.
+  - *A re-laid Q8_0 row* (`Q8_0RowValues`, see
+    [Weights prepared at load](#weights-prepared-at-load)) has a thread's
+    32 values as two 16-byte loads at a 32-byte place of the row and its
+    scale at the row's end. Two weight rows a thread over five to eight
+    rows of a pass then take 6 to 10 % less of a large projection than
+    they do over GGUF's blocks, and three and four rows of a pass take two
+    weight rows a thread as well (`kPairsOfFour`), which over blocks does
+    not repay the registers. Why the layout gains is not established: the
+    kernels hold as many registers and waves either way.
 
   The mixer's low-rank product of a few rows (`hcDownRowsKernel`) is built
   the same way.

@@ -53,6 +53,10 @@ enum GgmlType : uint32_t {
   kIQ1_M = 29,
   kBF16 = 30,
   kMXFP4 = 39,
+  // Not a type of GGML's: Q8_0 whose every row holds its values ahead of its
+  // scales (Qwen4Model's rowsFirst). No kernel of the kquant library reads
+  // it.
+  kQ8_0Rows = 0x1008,
 };
 
 struct TypeTraits {

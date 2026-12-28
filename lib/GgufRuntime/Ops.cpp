@@ -66,6 +66,16 @@ void Ops::matmul(const float *act, const Tensor &w, float *out, int64_t M) {
     HIPEP_HIP(step::product(stream_, act, w.data, w.type, out, M, N, K));
     return;
   }
+  // Rows-first Q8_0 is read by the products of a few rows and by Dense.h's
+  // of binary16 rows. Rows that came here as floats - more than a step's,
+  // fewer than Dense.h's are made for - go a step's worth at a time.
+  if (w.type == kQ8_0Rows && step::reads(w.type, K)) {
+    for (int64_t at = 0; at < M; at += step::kRows)
+      HIPEP_HIP(step::product(stream_, act + at * K, w.data, w.type,
+                              out + at * N, std::min(step::kRows, M - at), N,
+                              K));
+    return;
+  }
   if (w.type == kF32 || w.type == kF16 || w.type == kBF16) {
     HIPEP_HIP(kernels::denseMatmul(stream_, act, w.data, w.type, out, M, N, K));
     return;

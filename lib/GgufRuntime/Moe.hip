@@ -57,14 +57,16 @@ struct Q4K {
   struct Raw {
     uint32_t q[8];
   };
-  static __device__ __forceinline__ Head head(const uint8_t *block) {
+  static __device__ __forceinline__ Head head(const uint8_t *row, int b, int) {
+    const uint8_t *block = row + b * kBlockBytes;
     Head h;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
       h.w[i] = loadWord(block + 4 * i);
     return h;
   }
-  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
     const uint8_t *q = row + (stage >> 2) * kBlockBytes + 16 + 32 * (stage & 3);
     Raw r;
 #pragma unroll
@@ -97,7 +99,8 @@ struct Q5K {
   struct Raw {
     uint32_t q[8];
   };
-  static __device__ __forceinline__ Head head(const uint8_t *block) {
+  static __device__ __forceinline__ Head head(const uint8_t *row, int b, int) {
+    const uint8_t *block = row + b * kBlockBytes;
     Head h;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -107,7 +110,8 @@ struct Q5K {
       h.qh[i] = loadWord(block + 16 + 4 * i);
     return h;
   }
-  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
     const uint8_t *q = row + (stage >> 2) * kBlockBytes + 48 + 32 * (stage & 3);
     Raw r;
 #pragma unroll
@@ -146,7 +150,8 @@ struct Q6K {
     uint32_t ql[16];
     uint32_t qh[8];
   };
-  static __device__ __forceinline__ Head head(const uint8_t *block) {
+  static __device__ __forceinline__ Head head(const uint8_t *row, int b, int) {
+    const uint8_t *block = row + b * kBlockBytes;
     Head h;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -156,7 +161,8 @@ struct Q6K {
     h.d = d;
     return h;
   }
-  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
     const uint8_t *block = row + (stage >> 2) * kBlockBytes;
     const int half = (stage & 3) >> 1;
     Raw r;
@@ -215,13 +221,15 @@ struct Iq4Xs {
   struct Raw {
     uint32_t q[8];
   };
-  static __device__ __forceinline__ Head head(const uint8_t *block) {
+  static __device__ __forceinline__ Head head(const uint8_t *row, int b, int) {
+    const uint8_t *block = row + b * kBlockBytes;
     Head h;
     h.w[0] = loadWord(block);
     h.w[1] = loadWord(block + 4);
     return h;
   }
-  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage) {
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
     const uint8_t *q = row + (stage >> 2) * kBlockBytes + 8 + 32 * (stage & 3);
     Raw r;
 #pragma unroll

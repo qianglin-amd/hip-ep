@@ -94,8 +94,7 @@ __global__ void rowsKernel(const float *x, const uint8_t *w, const int32_t *ids,
     float acc[1] = {};
     if (at < n) {
       const int64_t row = ids[at];
-      const typename Values::Raw raw =
-          Values::fetch(w + (row * perRow + b) * Values::kBytes);
+      const typename Values::Raw raw = Values::at(w, row, perRow, b);
       float v[kValues];
       const float scale = Values::decode(raw, v);
       acc[0] = dotValues(v, values) * scale;
@@ -149,13 +148,18 @@ void launchProduct(hipStream_t s, const float *x, const void *w, float *out,
   // The registers of as few rows as hold the pass's - the fewer a wave
   // holds, the more of them are under way - and the weight rows two a
   // thread where the rows' loads outweigh those registers: measured, with
-  // two rows of the pass, and with five and more.
+  // two rows of the pass, and with five and more - and with three and four
+  // where a thread's values lie within a line of the cache (kPairsOfFour).
   if (T == 1)
     hipLaunchKernelGGL((productKernel<Values, 1, 1, Terms>),
                        gridFor(N, perRow), dim3(kBlock), 0, s, x, weight, out,
                        T, N, K, perRow, base, bases, gain);
   else if (T == 2)
     hipLaunchKernelGGL((productKernel<Values, 2, 2, Terms>),
+                       gridFor(N, perRow, 2), dim3(kBlock), 0, s, x, weight,
+                       out, T, N, K, perRow, base, bases, gain);
+  else if (T <= 4 && Values::kPairsOfFour)
+    hipLaunchKernelGGL((productKernel<Values, 4, 2, Terms>),
                        gridFor(N, perRow, 2), dim3(kBlock), 0, s, x, weight,
                        out, T, N, K, perRow, base, bases, gain);
   else if (T <= 4)
@@ -213,7 +217,8 @@ void launchSwiglu(hipStream_t s, const float *x, const void *gate,
 } // namespace
 
 bool reads(uint32_t wType, int64_t K) {
-  if (wType != kQ8_0 && wType != kF16 && wType != kBF16 && wType != kF32)
+  if (wType != kQ8_0 && wType != kQ8_0Rows && wType != kF16 &&
+      wType != kBF16 && wType != kF32)
     return false;
   if (K < kValues || K % kValues != 0)
     return false;
@@ -233,6 +238,9 @@ hipError_t product(hipStream_t s, const float *x, const void *w, uint32_t wType,
   switch (wType) {
   case kQ8_0:
     launchProduct<Q8_0Values>(s, x, w, out, T, N, K, base, terms, gain);
+    break;
+  case kQ8_0Rows:
+    launchProduct<Q8_0RowValues>(s, x, w, out, T, N, K, base, terms, gain);
     break;
   case kF16:
     launchProduct<F16Values>(s, x, w, out, T, N, K, base, terms, gain);
@@ -257,6 +265,9 @@ hipError_t rows(hipStream_t s, const float *x, const void *w, uint32_t wType,
   case kQ8_0:
     launchRows<Q8_0Values>(s, x, w, ids, count, out, cap, K, T);
     break;
+  case kQ8_0Rows:
+    launchRows<Q8_0RowValues>(s, x, w, ids, count, out, cap, K, T);
+    break;
   case kF16:
     launchRows<F16Values>(s, x, w, ids, count, out, cap, K, T);
     break;
@@ -279,6 +290,9 @@ hipError_t swiglu(hipStream_t s, const float *x, const void *gate,
   switch (wType) {
   case kQ8_0:
     launchSwiglu<Q8_0Values>(s, x, gate, up, hidden, T, F, K);
+    break;
+  case kQ8_0Rows:
+    launchSwiglu<Q8_0RowValues>(s, x, gate, up, hidden, T, F, K);
     break;
   case kF16:
     launchSwiglu<F16Values>(s, x, gate, up, hidden, T, F, K);
