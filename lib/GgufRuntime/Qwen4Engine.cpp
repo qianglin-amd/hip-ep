@@ -406,6 +406,22 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     sh16_ = alloc<uint16_t>(B * hp_.nFfShexp);
     if (hp_.pleLayer >= 0)
       pleEmb16_ = alloc<uint16_t>(B * hp_.pleHeads * hp_.pleHeadDim);
+    // The small unquantized weights a micro-batch's products read - the
+    // router, PLE's projections, the indexer's - as those products take
+    // them, instead of converting every value each time it is read.
+    const auto half = [&](const Tensor &w) {
+      if (!w || !dense::halves(w.type) || !dense::reads(w.type, w.ne[0]) ||
+          halfWeights_.count(w.data))
+        return;
+      const int64_t count = w.ne[0] * w.ne[1];
+      uint16_t *copy = alloc<uint16_t>(count);
+      HIPEP_HIP(dense::halfCopy(stream_, w.data, w.type, copy, count));
+      halfWeights_.emplace(w.data, copy);
+    };
+    for (const Qwen4Layer &L : model.layers())
+      for (const Tensor *w :
+           {&L.gateInp, &L.pleKey, &L.pleValue, &L.idxK, &L.idxQ})
+        half(*w);
   }
   moeOut_ = alloc<float>(B * E);
   moeParts_ = alloc<float>(std::min(B, step::kRows) * kUsed * E);
@@ -828,7 +844,10 @@ bool Qwen4Engine::halfRows(const Tensor &w, int64_t T) const {
 void Qwen4Engine::product(const float *act, const void *act16, const void *q8,
                           const Tensor &w, float *out, int64_t T) {
   if (act16 && dense::reads(w.type, w.ne[0])) {
-    HIPEP_HIP(dense::product(stream_, act16, w.data, w.type, out,
+    const auto half = halfWeights_.find(w.data);
+    const bool copied = half != halfWeights_.end();
+    HIPEP_HIP(dense::product(stream_, act16, copied ? half->second : w.data,
+                             copied ? static_cast<uint32_t>(kF16) : w.type, out,
                              /*outHalf=*/false, T, w.ne[1], w.ne[0]));
     return;
   }

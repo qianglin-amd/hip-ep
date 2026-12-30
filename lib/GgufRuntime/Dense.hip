@@ -145,6 +145,17 @@ struct Bf16 : Unpacked {
   }
 };
 
+// Binary16 as it lies: a halfCopy() of a weight of the two types above.
+struct Half : Unpacked {
+  static constexpr int kBlockBytes = 256 * 2;
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int stage,
+                                             int) {
+    Raw r;
+    __builtin_memcpy(&r, row + stage * 128, sizeof(r));
+    return r;
+  }
+};
+
 // A block's rows and this lane's place: the block takes rows 128 y.. of the
 // activations and tile x of the weight's rows, or, `rowsFast`, rows 128 x..
 // and tile y.
@@ -465,6 +476,31 @@ __global__ void postMixNormKernel(const float *res, _Float16 *unit,
   __builtin_memcpy(xn + ts * E + e, &h, sizeof(h));
 }
 
+// A thread: sixteen values of an F32 (`wide`) or BF16 weight as binary16,
+// each as its decoder above makes it.
+__global__ void halfCopyKernel(const uint8_t *w, bool wide, _Float16 *out,
+                               int64_t count) {
+  const int64_t i =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 16;
+  if (i >= count)
+    return;
+  Half16 h;
+  if (wide) {
+    float f[16];
+    __builtin_memcpy(f, w + i * 4, sizeof(f));
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+      h[j] = saturate(f[j]);
+  } else {
+    uint16_t b[16];
+    __builtin_memcpy(b, w + i * 2, sizeof(b));
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+      h[j] = saturate(__uint_as_float(static_cast<uint32_t>(b[j]) << 16));
+  }
+  __builtin_memcpy(out + i, &h, sizeof(h));
+}
+
 // Block (t, s): a stream's row from its unit row and scale, a thread eight
 // values of it.
 __global__ void streamRowsKernel(const _Float16 *unit, const float *scale,
@@ -530,13 +566,29 @@ bool mixes(int64_t hc, int64_t E, int64_t lowRank) {
          lowRank > 0 && lowRank % 256 == 0;
 }
 
+bool halves(uint32_t wType) { return wType == kF32 || wType == kBF16; }
+
+hipError_t halfCopy(hipStream_t s, const void *w, uint32_t wType, void *out,
+                    int64_t count) {
+  if (!halves(wType) || count <= 0 || count % 16 != 0)
+    return hipErrorInvalidValue;
+  (void)hipGetLastError();
+  hipLaunchKernelGGL(halfCopyKernel, dim3(tiles(count, 16 * 256)), dim3(256), 0,
+                     s, static_cast<const uint8_t *>(w), wType == kF32,
+                     static_cast<_Float16 *>(out), count);
+  return hipGetLastError();
+}
+
 hipError_t product(hipStream_t s, const void *act, const void *w,
                    uint32_t wType, void *out, bool outHalf, int64_t T,
                    int64_t N, int64_t K) {
-  if (!reads(wType, K))
+  // A copy is of a type reads() holds for.
+  if (!reads(wType == kF16 ? kBF16 : wType, K))
     return hipErrorInvalidValue;
   (void)hipGetLastError();
-  if (wType == kQ8_0)
+  if (wType == kF16)
+    launchProduct<Half>(s, act, w, out, outHalf, T, N, K);
+  else if (wType == kQ8_0)
     launchProduct<Q80>(s, act, w, out, outHalf, T, N, K);
   else if (wType == kQ8_0Rows)
     launchProduct<Q80Rows>(s, act, w, out, outHalf, T, N, K);

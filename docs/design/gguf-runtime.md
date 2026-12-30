@@ -351,6 +351,17 @@ stage that follows a large write pays for evicting it. So:
   streams from memory - a short prompt's `attn_qkv_gate`, whose rows are
   near - then takes a fifth longer than over blocks; loaded a block at a
   time it is within 4 % of that and the other projections are ahead.
+- An unquantized weight (F32, BF16) costs a lane more to turn into binary16
+  than the product it feeds: a value at a time, at every read. The few such
+  weights a micro-batch's products read - the router, PLE's two projections
+  and the indexer's two - are therefore written once, when the engine is
+  made, as the binary16 those products make of them (`dense::halfCopy`, the
+  decoders' own conversion), and the products read the copies: the same
+  values, so the same sums bit for bit, with PLE's projections in half the
+  time and the router's and the indexer's in two thirds to three quarters
+  of it. The copies take about 110 MB for this model and exist only where
+  micro-batches reach the grouped path; a step's products read the weights
+  as they are.
 
 ### Sparse attention kernels
 

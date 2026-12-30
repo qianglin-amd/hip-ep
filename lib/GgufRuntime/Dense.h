@@ -26,11 +26,22 @@ bool reads(uint32_t wType, int64_t K);
 // E values, a low-rank width of lowRank.
 bool mixes(int64_t hc, int64_t E, int64_t lowRank);
 
-// out [T, N] = act [T, K] * w^T for a weight w [N, K] that reads() holds for;
-// act is binary16, out binary16 (saturated) when outHalf, else F32.
+// out [T, N] = act [T, K] * w^T for a weight w [N, K] that reads() holds for,
+// or a halfCopy() of one (wType kF16); act is binary16, out binary16
+// (saturated) when outHalf, else F32.
 hipError_t product(hipStream_t s, const void *act, const void *w,
                    uint32_t wType, void *out, bool outHalf, int64_t T,
                    int64_t N, int64_t K);
+
+// product() makes binary16 of an unquantized weight (F32, BF16) a value at a
+// time, each time it reads one: several times the work of the product
+// itself. halves() tells those types, and halfCopy() writes the `count`
+// values of such a weight once as the binary16 the product would make of
+// them, for product() to read in its place: the same values, so the same
+// products.
+bool halves(uint32_t wType);
+hipError_t halfCopy(hipStream_t s, const void *w, uint32_t wType, void *out,
+                    int64_t count);
 
 // hidden [T, F] = SiLU(act gate^T) * (act up^T) for weights gate and up
 // [F, K] of one type that reads() holds for; act and hidden are binary16.

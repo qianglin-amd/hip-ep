@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hipep::gguf {
@@ -245,9 +246,12 @@ private:
   // cur_ holding the last mix: written from cur16_ where the last mixer wrote
   // only that.
   const float *curFloat(int64_t T);
+  // Binary16 copies of the unquantized weights the many-token products read
+  // (dense::halfCopy), by the weight's data.
+  std::unordered_map<const void *, const void *> halfWeights_;
   // out [T, N] = act * w^T. `act16`, when not null, is act as binary16:
-  // Dense.h's product takes it where it reads the weight. Otherwise
-  // Ops::matmul, `q8` as there.
+  // Dense.h's product takes it where it reads the weight, or its copy in
+  // halfWeights_. Otherwise Ops::matmul, `q8` as there.
   void product(const float *act, const void *act16, const void *q8,
                const Tensor &w, float *out, int64_t T);
   // The block's output, act * w^T, into blk_, or, where Dense.h's product
