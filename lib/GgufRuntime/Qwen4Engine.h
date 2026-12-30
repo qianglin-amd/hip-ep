@@ -27,6 +27,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
@@ -49,6 +50,10 @@ struct EngineOptions {
   // What drafts them: this DFlash2 drafter (whose blocks also bound `draft`),
   // or, when null, the model's MTP block.
   const Dflash2Model *drafter = nullptr;
+  // With a drafter, where the model holds an MTP block: both keep their
+  // caches. The block drafts, and the drafter where many drafts a round are
+  // kept, for as long as it gives more tokens for its time (generate()).
+  bool drafterAuto = false;
   // A round's drafts end where the drafter's confidence falls below this. The
   // MTP block's is its probabilities of the drafts so far, one times the
   // next: the chance that the model keeps a draft and every one before it. A
@@ -92,6 +97,12 @@ struct DraftStats {
   int64_t rounds = 0;   // passes
   int64_t drafted = 0;  // tokens drafted into them
   int64_t accepted = 0; // drafted tokens the model agreed with
+  // Of the rounds, those a DFlash2 drafter drafted: all of them, or, with
+  // EngineOptions::drafterAuto, those the MTP block did not.
+  int64_t drafterRounds = 0;
+  // With EngineOptions::drafterAuto: the times the drafter took over on
+  // trial, and those of them it went on past the trial.
+  int64_t trials = 0, switches = 0;
 };
 
 class Qwen4Engine {
@@ -301,14 +312,25 @@ private:
   // tokens the block predicts after the last of them.
   void draftAfter(const int32_t *tokens, int64_t R, const float *first,
                   const float *rest, const float *carryFrom, int64_t pos);
+  // While a drafter drafts, the MTP block's rows for R tokens at positions
+  // pos.., which read `streams` [R, hc, E]: held until flushStandBy() runs
+  // them into its caches, many at a time.
+  void mtpStandBy(const int32_t *tokens, int64_t R, const float *streams,
+                  int64_t pos);
+  void flushStandBy();
+  // The MTP block's drafts after a round's R tokens, its caches up to them.
+  void draftByMtp(const int32_t *tokens, int64_t R);
 
   // A DFlash2 drafter's drafts (Qwen4Dflash2.cpp).
   void setUpDflash();
   // Feature `tap` of the pass's T rows: the mix the layer being run reads.
   void dflashTap(int64_t tap, int64_t T);
-  // The first n rows of the last pass, whose features dfTaps_ holds, enter
-  // the drafter's caches at the positions the pass ran them at (pos_).
-  void dflashInject(int64_t n);
+  // The first n rows of the last pass, run from position `pos`, are the
+  // sequence's: their features stay in dfTaps_ for dflashInject().
+  void dflashKeep(int64_t n, int64_t pos);
+  // The rows kept enter the drafter's caches at their positions: before a
+  // block is drafted, and while the drafter stands by, many at a time.
+  void dflashInject();
   // drafts_: the drafter's block after `token` at the sequence's position.
   void dflashDraft(int32_t token);
 
@@ -558,6 +580,66 @@ private:
 
   // A DFlash2 drafter (null: the drafts are the MTP block's).
   const Dflash2Model *drafter_ = nullptr;
+  // The MTP block is set up: it drafts, or stands by for the drafter.
+  bool mtp_ = false;
+  // The drafts that are pending, or the next to be made, are the drafter's.
+  bool drafterDrafts_ = false;
+  float dflashMinProb_ = 0.0f; // the least confidence its drafts are run at
+  // With both (EngineOptions::drafterAuto), whose drafts a round runs. The
+  // MTP block's start a sequence: its pass costs a draft at a time, the
+  // drafter's the same whatever it leaves, which pays only where drafts are
+  // kept many a round. Where the block's last kTrialRounds rounds kept
+  // kTrialKept drafts, the drafter takes over on trial: it goes on past its
+  // first kTrialRounds rounds where their tokens, for the time they took,
+  // are kTrialMargin of the block's before it (it is given up before, once
+  // kTrialRoundsLeast rounds are under kTrialLeast of it), and from then on
+  // for as long as its last kTrialRounds rounds give no less than the block
+  // did. A trial lost doubles the rounds before the next. The two are
+  // compared over rounds each drafted itself: drafts made beside the other's
+  // rounds start where the other's failed, which flatters them (see the
+  // design document).
+  static constexpr int64_t kTrialRounds = 8;
+  static constexpr int64_t kTrialKept = 28;
+  static constexpr int64_t kTurnRounds = 32, kTurnRoundsMost = 256;
+  static constexpr double kTrialMargin = 1.05;
+  static constexpr int64_t kTrialRoundsLeast = 3;
+  static constexpr double kTrialLeast = 0.8;
+  struct Lately { // the last rounds of the one drafting, since it took over
+    float tokens[kTrialRounds] = {}, ms[kTrialRounds] = {};
+    int64_t rounds = 0;
+    void add(int64_t roundTokens, double roundMs) {
+      tokens[rounds % kTrialRounds] = static_cast<float>(roundTokens);
+      ms[rounds % kTrialRounds] = static_cast<float>(roundMs);
+      ++rounds;
+    }
+    double sum(const float *of) const {
+      double s = 0.0;
+      for (int64_t i = 0; i < std::min(rounds, kTrialRounds); ++i)
+        s += of[i];
+      return s;
+    }
+    // Tokens a millisecond.
+    double rate() const { return sum(tokens) / std::max(sum(ms), 1e-6); }
+  };
+  Lately lately_;
+  double level_ = 0.0; // the block's rate before the drafter took over
+  int64_t turnLeft_ = 0, turn_ = kTurnRounds;
+  double draftMs_ = 0.0; // what the pending drafts took to make
+  // After a round that gave `tokens` in `ms`: which of the two drafts next.
+  void routeDrafts(int64_t tokens, double ms);
+  // Rows the MTP block that stands by has not cached yet: their tokens and,
+  // a row each, the streams they read, the first at standByPos_. A round's
+  // few rows cost the block a pass's launches; kStandByRows of them cost
+  // little more.
+  static constexpr int64_t kStandByRows = 64;
+  float *standBy_ = nullptr;
+  int64_t standByCap_ = 0;
+  std::vector<int32_t> standByTokens_;
+  int64_t standByPos_ = 0;
+  // What a flush stages, apart from what a pass or a draft stages after it
+  // before the stream has read either.
+  int32_t *stageStandBy_ = nullptr;
+  int64_t *stageStandByPos_ = nullptr;
   // Per trunk layer: which feature the mix it reads is, or -1.
   std::vector<int64_t> tapOf_;
   // Per drafter layer, the keys and values of the sequence's tokens at their
@@ -565,12 +647,15 @@ private:
   // (binary16, dfRows_ rows of [KV heads, head]).
   std::vector<void *> dfK_, dfV_;
   int64_t dfRows_ = 0;
-  // A pass's rows: their features, the features' projection, and a layer's
-  // keys and values of them.
+  // Rows' features (dfHeld_ rows kept from dfHeldPos_ on, then the pass's),
+  // the features' projection, and a layer's keys and values of them.
   float *dfTaps_ = nullptr, *dfCtx_ = nullptr, *dfKraw_ = nullptr,
         *dfVraw_ = nullptr;
-  // A block: its tokens and first position (device, and staged), its rows
-  // through a layer, and what attention needs.
+  int64_t dfHeld_ = 0, dfHeldPos_ = 0, dfHeldMost_ = 0;
+  bool dfHeldOfPass_ = false; // they are the last pass's, at pos_
+  // A block: its tokens and first position, then that of the rows being
+  // injected (device, and staged), its rows through a layer, and what
+  // attention needs.
   int32_t *dfBlock_ = nullptr, *stageDfBlock_ = nullptr;
   int64_t *dfPos_ = nullptr, *stageDfPos_ = nullptr;
   float *dfX_ = nullptr, *dfH_ = nullptr, *dfDyn_ = nullptr, *dfConv_ = nullptr,

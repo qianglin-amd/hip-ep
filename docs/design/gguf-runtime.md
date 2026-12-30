@@ -34,10 +34,10 @@ library and the HIP runtime on the path.
 hipep-gguf info     -m model-00001-of-00002.gguf
 hipep-gguf generate -m model.gguf --tokens 760,6722,314 | --prompt ids.txt
                     [-n 32] [-c 4096] [--kv-page 4096] [-b N]
-                    [--draft 7 | --drafter drafter.gguf]
+                    [--draft 7 | --drafter drafter.gguf [--drafter-auto]]
 hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-b N] [--prompt ids.txt]
                     [-c N] [--kv-page 4096]
-                    [--draft 7 | --drafter drafter.gguf] [--check]
+                    [--draft 7 | --drafter drafter.gguf [--drafter-auto]] [--check]
                     [--pick-exact | --logits]
 hipep-gguf kld      -m model.gguf --base base.kld [--chunks N] [-b 512]
 ```
@@ -50,7 +50,9 @@ the block drafts on after, and `--draft-exact` picks drafts with the output
 head itself. `--drafter F` takes the drafts from a DFlash2 drafter instead, a
 GGUF file of its own (see
 [Drafts from a DFlash2 drafter](#drafts-from-a-dflash2-drafter)); `--draft`
-then defaults to 7. `bench --check` also decodes the same tokens without
+then defaults to 7, and `--drafter-auto` keeps the MTP block drafting beside
+it, each where it gives more ([Drafts from both](#drafts-from-both)).
+`bench --check` also decodes the same tokens without
 drafts: the drafted sequence must be that one, and the distribution after it
 the same. It reports where they part if they do, and by how much the
 undrafted pick led there.
@@ -624,6 +626,57 @@ head once a draft. It costs more than a round's MTP drafts when few of them
 are kept and less when many are: it gains on text it drafts well and loses
 to the MTP block, or to decoding without drafts, on text it does not. The
 drafted sequence is the undrafted one either way.
+
+### Drafts from both
+
+Which of the two drafts better follows the text, and changes within a
+sequence. A drafter's pass costs the same whatever it leaves and its round
+runs a whole block, so it leads where nearly all of a block is kept; the MTP
+block costs a draft at a time and stops where it is unsure, so it leads
+elsewhere, by more the harder the text and the longer the context. With a
+drafter, where the model has an MTP block, `EngineOptions::drafterAuto`
+(`--drafter-auto`) sets both up, and a round's drafts are those of the one
+that has been giving more tokens for its time. The drafted sequence is the
+undrafted one whoever drafts.
+
+- **Standing by.** The one that does not draft must still hold the
+  sequence, or it could not take over, and neither is run every round for
+  that. The MTP block's rows need the streams the pass left for them, which
+  the next pass writes over: they are copied aside with their tokens
+  (`mtpStandBy`) and enter the block's caches `kStandByRows` (64) at a time,
+  or when the block is to draft (`flushStandBy`); a pass of the block over
+  that many rows costs little more than one over a round's few. Every pass
+  leaves the drafter's features anyway; those of the rows kept stay where
+  they are (`dflashKeep`), the next pass's go after them, and they are
+  injected when the buffer is full or when the drafter is to draft
+  (`dflashInject`). Either way a round of the one that drafts costs a few
+  tenths of a percent more.
+- **Whose drafts.** The MTP block starts a sequence. Once its last
+  `kTrialRounds` (8) rounds kept `kTrialKept` (28) drafts - a drafter leads
+  on no other text - the drafter takes over on trial. It goes on past its
+  first eight rounds if they gave `kTrialMargin` (1.05) of the tokens a
+  millisecond that the block's last eight gave, and from then on for as
+  long as its last eight give no less than those; a trial that is under
+  `kTrialLeast` (0.8) of them after `kTrialRoundsLeast` (3) rounds is given
+  up there. A trial lost doubles the rounds before the next (from
+  `kTurnRounds`, 32, to 256). A round's time is that of its pass and of
+  making the drafts the pass ran (`routeDrafts`).
+- **Each by its own rounds.** The two are compared over rounds each drafted
+  itself. Drafts of the one standing by, made at the positions of the
+  other's rounds, would compare them every round, but they are not what it
+  would draft alone: a round starts where the round before it failed, so
+  the one standing by is asked only at positions the other found hard and
+  never at those it finds hard itself. Counted so it looked 3 to 20 percent
+  better than it is alone, and a rule that followed it went to the worse of
+  the two. No count of a source's own drafts tells which of the two leads,
+  either: the drafter leads on some text where it keeps three and a half
+  tokens a round and trails on other text where it keeps four and a half.
+
+This is for text whose kind is not known beforehand: it stays within a few
+percent of the MTP block where the block leads, on hard text and at long
+context as well, and takes part of the drafter's lead where the drafter
+leads, since it starts with the block and tries the drafter only now and
+then. Where the drafter is known to lead, `--drafter` alone is faster.
 
 ### A round's pass is a pass of steps
 

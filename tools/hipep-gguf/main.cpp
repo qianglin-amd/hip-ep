@@ -27,7 +27,9 @@
 // --draft-more, --draft-more-step: the least such chance it drafts on after;
 // --draft-exact: drafts picked by the output head itself, not its sketch),
 // or, with --drafter, by that DFlash2 drafter, a block of drafts a pass
-// (--draft-p: the least confidence of its selector a draft is run at).
+// (--draft-p: the least confidence of its selector a draft is run at;
+// --drafter-auto: the MTP block drafts, and the drafter where many drafts a
+// round are kept, for as long as it gives more tokens for its time).
 // `bench --check` also decodes a token at a time from each step's logits and
 // reports where the two sequences part and, with drafts, how far apart the
 // states they leave are.
@@ -110,6 +112,9 @@ void usage() {
       "  --draft N        tokens drafted a round at most\n"
       "  --drafter F      drafts by the DFlash2 drafter F (a GGUF file), not\n"
       "                   the model's MTP block; --draft 7 unless given\n"
+      "  --drafter-auto   with --drafter: the MTP block drafts, and the\n"
+      "                   drafter where many drafts a round are kept, for as\n"
+      "                   long as it gives more tokens for its time\n"
       "  --draft-p P      least confidence a draft is run at: the MTP\n"
       "                   block's chance that it and the drafts before it\n"
       "                   are kept, a DFlash2 selector's of the draft alone\n"
@@ -166,6 +171,7 @@ EngineOptions engineOptions(const Args &a, const Dflash2Model *drafter,
   o.draftMinProb = a.getFloat("draft-p", o.draftMinProb);
   o.draftMoreProb = a.getFloat("draft-more", o.draftMoreProb);
   o.draftMoreStep = a.getFloat("draft-more-step", o.draftMoreStep);
+  o.drafterAuto = a.options.count("drafter-auto") > 0;
   o.draftScreen = !a.options.count("draft-exact");
   o.headSketch = !a.options.count("pick-exact");
   // A round's pass runs up to draft tokens past the ones it keeps.
@@ -221,6 +227,13 @@ void printDraftStats(const DraftStats &s, int64_t tokens) {
                s.rounds ? static_cast<double>(tokens) / s.rounds : 0.0,
                (long long)s.accepted, (long long)s.drafted,
                s.drafted ? 100.0 * s.accepted / s.drafted : 0.0);
+  if (s.trials > 0 || (s.drafterRounds > 0 && s.drafterRounds < s.rounds))
+    std::fprintf(stderr,
+                 "drafts: the drafter's in %lld of the rounds, the MTP "
+                 "block's in the others; %lld trials of the drafter, %lld "
+                 "it went on after\n",
+                 (long long)s.drafterRounds, (long long)s.trials,
+                 (long long)s.switches);
 }
 
 int runInfo(const Qwen4Model &model) {
@@ -526,6 +539,9 @@ int runBench(const Qwen4Model &model, const Dflash2Model *drafter,
     s.rounds -= before.rounds;
     s.drafted -= before.drafted;
     s.accepted -= before.accepted;
+    s.drafterRounds -= before.drafterRounds;
+    s.trials -= before.trials;
+    s.switches -= before.switches;
     printDraftStats(s, draftedTokens);
   }
   if (o.draft > 0 || !wholeLogits) {
@@ -672,6 +688,8 @@ int main(int argc, char **argv) {
     std::unique_ptr<Dflash2Model> drafter;
     if (a.options.count("drafter"))
       drafter = Dflash2Model::load(a.get("drafter"), /*verbose=*/true);
+    else if (a.options.count("drafter-auto"))
+      throw std::runtime_error("--drafter-auto needs --drafter");
     if (a.command == "kld")
       return runKld(*model, drafter.get(), a);
     if (a.command == "bench")

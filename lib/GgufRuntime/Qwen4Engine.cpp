@@ -187,9 +187,12 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     useGraph_ = false;
     // A gate that is given is every draft's unless the late one is given
     // too.
+    mtp_ = !drafter_ || (options.drafterAuto && model.mtp());
+    drafterDrafts_ = drafter_ && !mtp_;
     const bool given = options_.draftMinProb >= 0.0f;
+    dflashMinProb_ = given ? options_.draftMinProb : 0.6f;
     if (!given)
-      options_.draftMinProb = drafter_ ? 0.6f : 0.4f;
+      options_.draftMinProb = 0.4f;
     if (options_.draftMoreProb < 0.0f)
       options_.draftMoreProb = given ? options_.draftMinProb : 0.5f;
     if (options_.draftMoreStep < 0.0f)
@@ -215,7 +218,7 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     }
   }
   loWidth = std::max(loWidth, model.headDown.ne[1]);
-  const bool mtp = draft_ > 0 && !drafter_;
+  const bool mtp = mtp_;
   if (mtp) {
     const Qwen4Mtp &m = model.mtp();
     loWidth = std::max({loWidth, m.layer.hcAttnDownInject.ne[1],
@@ -493,6 +496,12 @@ void Qwen4Engine::reset() {
   history_.clear();
   specPending_ = 0;
   draftPos_ = -1;
+  drafterDrafts_ = drafter_ && !mtp_;
+  dfHeld_ = 0;
+  lately_ = Lately();
+  turnLeft_ = 0;
+  turn_ = kTurnRounds;
+  standByTokens_.clear();
 }
 
 PagedRows Qwen4Engine::paged(int64_t offset, bool pools) const {
@@ -1142,9 +1151,8 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
 
 bool Qwen4Engine::endsInLastRow(int64_t T, int64_t logitsFrom) const {
   const std::vector<Qwen4Layer> &layers = model_.layers();
-  return T >= kLastRowTokens && logitsFrom >= T - 1 &&
-         !(draft_ > 0 && !drafter_) && !spec_ && !layers.empty() &&
-         !layers.back().recurrent && !layers.back().ple;
+  return T >= kLastRowTokens && logitsFrom >= T - 1 && !mtp_ && !spec_ &&
+         !layers.empty() && !layers.back().recurrent && !layers.back().ple;
 }
 
 void Qwen4Engine::lastRow(const Qwen4Layer &L, int64_t slot, int64_t T,
@@ -1485,6 +1493,11 @@ void Qwen4Engine::stage(const int32_t *tokens, int64_t T) {
 
 void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
                           float *logitsHost, bool pick) {
+  // The MTP block's rows of this pass follow those it has yet to cache, and
+  // the drafter's features of it those it has yet to inject.
+  flushStandBy();
+  if (drafter_)
+    dflashInject();
   prepareRules(T);
   stage(tokens, T);
   const bool wantLogits = logitsHost && logitsFrom < T;
@@ -1531,9 +1544,11 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
   // The drafter's rows for these tokens. The MTP block's each read the
   // streams after the token before it, the first the row carried from the
   // pass before.
-  if (drafter_)
-    dflashInject(T);
-  else if (draft_ > 0)
+  if (drafter_) {
+    dflashKeep(T, position_);
+    dflashInject();
+  }
+  if (mtp_)
     mtpRows(tokens_, carry_, res_, res_ + (T - 1) * hp_.hc * hp_.nEmbd, T,
             position_, pos_, /*predict=*/false);
   if (!pick || drafts)
@@ -1655,7 +1670,7 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
 
   // The final mixer is the output norm; only the rows asked for go on, as
   // many at a time as logits_ holds. The MTP block reads every row's streams.
-  if (logitsFrom < T || (draft_ > 0 && !drafter_))
+  if (logitsFrom < T || mtp_)
     streamsToFloat(lastAlone ? 1 : T);
   // The rows the head reads: the last one is at row 0 where it went on
   // alone.

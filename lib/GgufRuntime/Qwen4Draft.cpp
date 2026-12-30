@@ -59,9 +59,15 @@ void Qwen4Engine::setUpDrafts() {
     setUpPick();
   specTop_ = alloc<int32_t>(specRows_);
   stageTop_ = allocPinned<int32_t>(specRows_);
-  if (drafter_) {
+  if (drafter_)
     setUpDflash();
+  if (!mtp_)
     return;
+  if (drafter_) {
+    standByCap_ = std::min(kStandByRows, options_.maxBatch);
+    standBy_ = alloc<float>(standByCap_ * hcE);
+    stageStandBy_ = allocPinned<int32_t>(standByCap_);
+    stageStandByPos_ = allocPinned<int64_t>(1);
   }
   draftTok_ = alloc<int32_t>(draft_);
   stageDraftTok_ = allocPinned<int32_t>(draft_);
@@ -274,6 +280,39 @@ void Qwen4Engine::mtpPick(int64_t step) {
   profilePrefix_ = nullptr;
 }
 
+void Qwen4Engine::mtpStandBy(const int32_t *tokens, int64_t R,
+                             const float *streams, int64_t pos) {
+  const int64_t hcE = hp_.hc * hp_.nEmbd;
+  const int64_t held = static_cast<int64_t>(standByTokens_.size());
+  if (held == 0)
+    standByPos_ = pos;
+  HIPEP_HIP(hipMemcpyAsync(standBy_ + held * hcE, streams,
+                           R * hcE * sizeof(float), hipMemcpyDeviceToDevice,
+                           stream_));
+  standByTokens_.insert(standByTokens_.end(), tokens, tokens + R);
+  // Room for a round's rows is kept: they are copied from the streams a
+  // flush would write over.
+  if (held + R > standByCap_ - specRows_)
+    flushStandBy();
+}
+
+void Qwen4Engine::flushStandBy() {
+  const int64_t R = static_cast<int64_t>(standByTokens_.size());
+  if (R == 0)
+    return;
+  const int64_t hcE = hp_.hc * hp_.nEmbd;
+  std::copy(standByTokens_.begin(), standByTokens_.end(), stageStandBy_);
+  HIPEP_HIP(hipMemcpyAsync(tokens_, stageStandBy_, R * sizeof(int32_t),
+                           hipMemcpyHostToDevice, stream_));
+  stageStandByPos_[0] = standByPos_;
+  HIPEP_HIP(hipMemcpyAsync(mtpPos_, stageStandByPos_, sizeof(int64_t),
+                           hipMemcpyHostToDevice, stream_));
+  // The last row's streams are then the carry: what the row after it reads.
+  mtpRows(tokens_, standBy_, standBy_ + hcE, standBy_ + (R - 1) * hcE, R,
+          standByPos_, mtpPos_, /*predict=*/false);
+  standByTokens_.clear();
+}
+
 void Qwen4Engine::draftAfter(const int32_t *tokens, int64_t R,
                              const float *first, const float *rest,
                              const float *carryFrom, int64_t pos) {
@@ -319,6 +358,21 @@ void Qwen4Engine::draftAfter(const int32_t *tokens, int64_t R,
   }
 }
 
+void Qwen4Engine::draftByMtp(const int32_t *tokens, int64_t R) {
+  const int64_t hcE = hp_.hc * hp_.nEmbd;
+  if (standByTokens_.empty()) {
+    // The tokens enter the block's caches with the streams the pass computed
+    // before each, and the last of them, the model's own next token, drafts.
+    draftAfter(tokens, R, res_, res_ + hcE, res_ + (R - 1) * hcE,
+               position_ - (R - 1));
+    return;
+  }
+  // They follow rows the block has yet to cache: those, then the draft.
+  mtpStandBy(tokens, R, res_, position_ - (R - 1));
+  flushStandBy();
+  draftAfter(tokens + R - 1, 1, carry_, nullptr, nullptr, position_);
+}
+
 void Qwen4Engine::generate(int32_t token, std::vector<int32_t> &out) {
   if (draft_ <= 0)
     throw std::runtime_error("generate() needs EngineOptions::draft");
@@ -326,16 +380,38 @@ void Qwen4Engine::generate(int32_t token, std::vector<int32_t> &out) {
     throw std::runtime_error("the sequence would pass the context of " +
                              std::to_string(capacity_) + " tokens");
   reservePages(position_ + 1);
+  using Clock = std::chrono::steady_clock;
+  const auto msSince = [](Clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+  };
   if (draftPos_ != position_ || draftToken_ != token) {
-    if (drafter_)
+    const Clock::time_point t = Clock::now();
+    if (drafterDrafts_) {
+      if (mtp_) {
+        // The row held for this position, should another token take it.
+        const int64_t held = static_cast<int64_t>(standByTokens_.size());
+        if (held > 0 && standByPos_ + held - 1 == position_) {
+          standByTokens_.back() = token;
+        } else {
+          flushStandBy();
+          mtpStandBy(&token, 1, carry_, position_);
+        }
+      }
       dflashDraft(token);
-    else
+    } else {
+      // Whatever rows the block holds are before this one.
+      flushStandBy();
       draftAfter(&token, 1, carry_, nullptr, nullptr, position_);
+    }
+    draftMs_ = msSince(t);
   }
+  const int64_t at = position_;
   const int64_t n = static_cast<int64_t>(drafts_.size());
   std::vector<int32_t> rows(1, token);
   rows.insert(rows.end(), drafts_.begin(), drafts_.end());
+  const Clock::time_point passAt = Clock::now();
   speculate(rows.data(), n + 1);
+  const double passMs = msSince(passAt);
   // Row i's pick is the token after it: a draft stands while it is that.
   int64_t kept = 0;
   while (kept < n && drafts_[kept] == stageTop_[kept])
@@ -345,25 +421,73 @@ void Qwen4Engine::generate(int32_t token, std::vector<int32_t> &out) {
   ++draftStats_.rounds;
   draftStats_.drafted += n;
   draftStats_.accepted += kept;
+  if (drafterDrafts_)
+    ++draftStats_.drafterRounds;
   commit(kept + 1);
   if (position_ >= capacity_) {
     draftPos_ = -1;
     HIPEP_HIP(hipStreamSynchronize(stream_));
     return;
   }
-  // The rows the sequence kept enter a DFlash2 drafter's caches, and the
-  // model's own next token, after them, drafts the next round.
-  if (drafter_) {
-    dflashInject(kept + 1);
+  const int64_t R = kept + 1;
+  if (drafter_ && mtp_)
+    routeDrafts(R, draftMs_ + passMs);
+  // The tokens the sequence now holds after `token` enter the caches of
+  // the one that drafts, and the model's own next token, the last of them,
+  // drafts the next round. The other, standing by, holds them for later.
+  const Clock::time_point t = Clock::now();
+  if (drafterDrafts_) {
+    if (mtp_)
+      mtpStandBy(out.data(), R, res_, at + 1);
+    dflashKeep(R, at);
     dflashDraft(out.back());
+  } else {
+    if (drafter_) {
+      dflashKeep(R, at);
+      // A pass's features follow those held.
+      if (dfHeld_ + specRows_ > dfHeldMost_)
+        dflashInject();
+    }
+    draftByMtp(out.data(), R);
+  }
+  draftMs_ = msSince(t);
+}
+
+void Qwen4Engine::routeDrafts(int64_t tokens, double ms) {
+  lately_.add(tokens, ms);
+  if (!drafterDrafts_) {
+    if (turnLeft_ > 0)
+      --turnLeft_;
+    // Each round's tokens are its kept drafts and the one after them.
+    if (turnLeft_ > 0 || lately_.rounds < kTrialRounds ||
+        lately_.sum(lately_.tokens) < kTrialKept + kTrialRounds)
+      return;
+    level_ = lately_.rate();
+    drafterDrafts_ = true;
+    lately_ = Lately();
+    ++draftStats_.trials;
     return;
   }
-  // The tokens after `token` that the sequence now holds enter the MTP
-  // block's caches with the streams the pass computed before each, and the
-  // model's own next token, after the last of them, drafts the next round.
-  const int64_t hcE = hp_.hc * hp_.nEmbd;
-  draftAfter(out.data(), kept + 1, res_, res_ + hcE, res_ + kept * hcE,
-             position_ - kept);
+  // A trial is judged at its end, and before it only to give up one that is
+  // far behind: a few rounds say little more than that.
+  const int64_t n = lately_.rounds;
+  if (n < kTrialRoundsLeast)
+    return;
+  const double least = n < kTrialRounds    ? kTrialLeast
+                       : n == kTrialRounds ? kTrialMargin
+                                           : 1.0;
+  if (lately_.rate() >= least * level_) {
+    if (n == kTrialRounds) {
+      ++draftStats_.switches;
+      turn_ = kTurnRounds;
+    }
+    return;
+  }
+  drafterDrafts_ = false;
+  lately_ = Lately();
+  if (n <= kTrialRounds)
+    turn_ = std::min(2 * turn_, kTurnRoundsMost);
+  turnLeft_ = turn_;
 }
 
 } // namespace hipep::gguf

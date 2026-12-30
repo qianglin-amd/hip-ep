@@ -88,14 +88,17 @@ void Qwen4Engine::setUpDflash() {
   const int64_t rows =
       std::min(options_.maxBatch, std::max<int64_t>({d.window, B, 8}));
   dfTaps_ = alloc<float>(rows * taps * E);
+  // What a drafter that stands by keeps before it injects: a round's few
+  // rows cost the launches of a pass's many.
+  dfHeldMost_ = std::min<int64_t>(rows, 64);
   dfCtx_ = alloc<float>(rows * E);
   dfKraw_ = alloc<float>(rows * G * D);
   dfVraw_ = alloc<float>(rows * G * D);
 
   dfBlock_ = alloc<int32_t>(B);
   stageDfBlock_ = allocPinned<int32_t>(B);
-  dfPos_ = alloc<int64_t>(1);
-  stageDfPos_ = allocPinned<int64_t>(1);
+  dfPos_ = alloc<int64_t>(2);
+  stageDfPos_ = allocPinned<int64_t>(2);
   for (float **p : {&dfX_, &dfH_, &dfConv_, &dfQ_, &dfQrot_, &dfAttn_, &dfOut_})
     *p = alloc<float>(B * E);
   dfDyn_ = alloc<float>(B * 2 * d.convKernel * (E / d.convGroup));
@@ -128,31 +131,46 @@ void Qwen4Engine::setUpDflash() {
 void Qwen4Engine::dflashTap(int64_t tap, int64_t T) {
   HIPEP_PROFILE("dflash.tap");
   const Dflash2HParams &d = drafter_->hparams();
+  const int64_t taps = static_cast<int64_t>(d.tapLayers.size());
   const int64_t at = rowsOutOfSight(T, d.window) * hp_.nEmbd;
   HIPEP_HIP(dflash2::tapRows(
       stream_,
       curFloat_ ? static_cast<const void *>(cur_ + at)
                 : static_cast<const void *>(
                       static_cast<const uint16_t *>(cur16_) + at),
-      !curFloat_, dfTaps_, T - rowsOutOfSight(T, d.window), hp_.nEmbd,
-      static_cast<int64_t>(d.tapLayers.size()), tap));
+      !curFloat_, dfTaps_ + dfHeld_ * taps * hp_.nEmbd,
+      T - rowsOutOfSight(T, d.window), hp_.nEmbd, taps, tap));
 }
 
-void Qwen4Engine::dflashInject(int64_t n) {
+void Qwen4Engine::dflashKeep(int64_t n, int64_t pos) {
+  // The features are those of the pass's rows in sight (dflashTap); only a
+  // pass of decode() is long enough to have others, and no row is held
+  // when it runs.
+  const int64_t skip = rowsOutOfSight(n, drafter_->hparams().window);
+  dfHeldOfPass_ = dfHeld_ == 0 && skip == 0;
+  if (dfHeld_ == 0)
+    dfHeldPos_ = pos + skip;
+  dfHeld_ += n - skip;
+}
+
+void Qwen4Engine::dflashInject() {
+  const int64_t n = dfHeld_;
+  if (n == 0)
+    return;
+  dfHeld_ = 0;
   const Dflash2HParams &d = drafter_->hparams();
   const std::vector<Dflash2Layer> &layers = drafter_->layers();
   const int64_t E = hp_.nEmbd, G = d.nHeadKv, D = d.headDim;
   profilePrefix_ = "dflash:";
-  // The features are those of the pass's rows in sight (dflashTap); only a
-  // pass of decode() is long enough to have others, and it starts at
-  // position_.
+  // The positions the pass ran them at, or, of rows of more passes than the
+  // last, the first's: staged apart from a block's position, which may be
+  // staged before the stream has read this one.
   const int64_t *pos = pos_;
-  if (const int64_t skip = rowsOutOfSight(n, d.window); skip > 0) {
-    stageDfPos_[0] = position_ + skip;
-    HIPEP_HIP(hipMemcpyAsync(dfPos_, stageDfPos_, sizeof(int64_t),
+  if (!dfHeldOfPass_) {
+    stageDfPos_[1] = dfHeldPos_;
+    HIPEP_HIP(hipMemcpyAsync(dfPos_ + 1, stageDfPos_ + 1, sizeof(int64_t),
                              hipMemcpyHostToDevice, stream_));
-    pos = dfPos_;
-    n -= skip;
+    pos = dfPos_ + 1;
   }
 
   {
@@ -195,6 +213,8 @@ void Qwen4Engine::dflashDraft(int32_t token) {
   drafts_.clear();
   draftToken_ = token;
   draftPos_ = position_;
+  // The block reads the caches of every row before it.
+  dflashInject();
   // Draft i is run at position_ + 1 + i, which the context must hold.
   const int64_t steps = std::min(draft_, capacity_ - position_ - 1);
   if (steps <= 0)
@@ -357,7 +377,7 @@ void Qwen4Engine::dflashDraft(int32_t token) {
   profilePrefix_ = nullptr;
 
   for (int64_t i = 0; i < steps; ++i) {
-    if (!(stageDfConf_[i] >= options_.draftMinProb))
+    if (!(stageDfConf_[i] >= dflashMinProb_))
       break;
     drafts_.push_back(stageDfPick_[i]);
   }
