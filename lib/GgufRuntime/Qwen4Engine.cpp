@@ -7,6 +7,7 @@
 
 #include "Dense.h"
 #include "Draft.h"
+#include "Gdn.h"
 #include "HipCheck.h"
 #include "Kernels.h"
 #include "Moe.h"
@@ -279,6 +280,10 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
   gdnOut_ = alloc<float>(B * Hv * Ds);
   conv16_ = alloc<uint16_t>(B * convChannels);
   gdnOut16_ = alloc<uint16_t>(B * Hv * Ds);
+  // The rule is given fewer than 2 kRuleRows rows at a time.
+  const int64_t ruleRows = std::min(B, 2 * kRuleRows - 1);
+  if (gdn::chunks(ruleRows, Hk, Hv, Ds))
+    rulePrep_ = alloc<uint16_t>(gdn::prepValues(ruleRows, Hv));
   decay_ = alloc<float>(B * Hv);
   betaRaw_ = alloc<float>(B * Hv);
   y_ = alloc<float>(B * std::max(Hv * Ds, hp_.nHead * D));
@@ -1022,15 +1027,23 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
     {
       HIPEP_PROFILE(stages ? "gdn.rule" : nullptr);
       float *state = ssmState_[slot];
-      HIPEP_KERNEL(hip_gated_delta_net(
-          stream_, chunked ? conv16_ : static_cast<void *>(conv),
-          decay + t0 * Hv, beta + t0 * Hv, nullptr, state,
-          static_cast<const float *>(L.ssmALog.data),
-          static_cast<const float *>(L.ssmDt.data),
-          chunked ? gdnOut16_ : static_cast<void *>(gdnOut_),
-          spec_ ? ssmAlt_[slot] : state, n, 1, Hk, Hv, D, D,
-          1.0f / std::sqrt(static_cast<float>(D)), chunked ? 2 : 4, 0, 0,
-          nullptr));
+      const float *aLog = static_cast<const float *>(L.ssmALog.data);
+      const float *dt = static_cast<const float *>(L.ssmDt.data);
+      const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+      // The same rule either way, bit for bit: Gdn.h's makes once what the
+      // library's chunked kernel makes in every slice of a state.
+      if (chunked && rulePrep_ && gdn::chunks(n, Hk, Hv, D))
+        HIPEP_HIP(gdn::rule(stream_, conv16_, decay + t0 * Hv, beta + t0 * Hv,
+                            state, aLog, dt, rulePrep_, gdnOut16_,
+                            spec_ ? ssmAlt_[slot] : state, n, Hk, Hv, D,
+                            scale));
+      else
+        HIPEP_KERNEL(hip_gated_delta_net(
+            stream_, chunked ? conv16_ : static_cast<void *>(conv),
+            decay + t0 * Hv, beta + t0 * Hv, nullptr, state, aLog, dt,
+            chunked ? gdnOut16_ : static_cast<void *>(gdnOut_),
+            spec_ ? ssmAlt_[slot] : state, n, 1, Hk, Hv, D, D, scale,
+            chunked ? 2 : 4, 0, 0, nullptr));
     }
     HIPEP_PROFILE(stages ? "gdn.norm" : nullptr);
     // z: the last Hv*D columns of the fused projection.

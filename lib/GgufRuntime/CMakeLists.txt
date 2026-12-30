@@ -32,6 +32,7 @@ hip_add_library(hipep_gguf STATIC
   Dense.hip
   Dflash2.hip
   Draft.hip
+  Gdn.hip
   HeadPick.hip
   Kernels.hip
   Moe.hip

@@ -452,6 +452,8 @@ private:
         *gdnOut_ = nullptr, *y_ = nullptr;
   // The chunked rule (many tokens) reads F16 rows and writes F16 output.
   void *conv16_ = nullptr, *gdnOut16_ = nullptr;
+  // What the chunked rule prepares of the rows it is given (Gdn.h).
+  void *rulePrep_ = nullptr;
   float *decay_ = nullptr, *betaRaw_ = nullptr;
   float *qfull_ = nullptr, *kraw_ = nullptr, *vraw_ = nullptr, *qrot_ = nullptr,
         *attnOut_ = nullptr;

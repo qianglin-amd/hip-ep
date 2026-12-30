@@ -113,6 +113,7 @@ a few percent more in total, and is the one to decide by.
 | `Moe` | the routed experts of many tokens, grouped by expert (`Moe.h`) |
 | `Dense` | products of many tokens by a dense weight and the hyper-connection mixer built on them (`Dense.h`) |
 | `WmmaProduct.h` | the device code `Moe` and `Dense` share: a block of rows staged through shared memory against weight rows dequantized in registers |
+| `Gdn` | the gated delta rule of many rows: the kernel library's chunked rule, with what a chunk computes apart from the state made once (`Gdn.h`) |
 | `Qsa` | sparse attention: pooled keys, scores, selection and the attention kernel (`Qsa.h`) |
 | `Step`, `StepWeights.h` | products of the few rows of a one-token step or a round's pass by a dense weight read in place (`Step.h`) |
 | `StepMoe`, `StepQuants.h` | the routed experts of those rows, and a one-token layer's feed-forward as one launch (`StepMoe.h`) |
@@ -199,9 +200,10 @@ over the union of two consecutive tokens' selections and tails, masked per
 token, reading the caches in place (see below). A micro-batch whose tokens
 see at most the budget's pools runs the dense kernel, which computes the
 same. The gated
-delta rule runs on `hip_gated_delta_net` (chunked over F16 rows for many
-tokens); its value heads are reordered at load into that kernel's q/k
-pairing.
+delta rule runs on `hip_gated_delta_net`, and for many tokens on the
+runtime's launches of that kernel's chunked rule over F16 rows (`Gdn.h`, see
+[The delta rule of many tokens](#the-delta-rule-of-many-tokens)); its value
+heads are reordered at load into that kernel's q/k pairing.
 
 ### The caches in pages
 
@@ -362,6 +364,54 @@ stage that follows a large write pays for evicting it. So:
   of it. The copies take about 110 MB for this model and exist only where
   micro-batches reach the grouped path; a step's products read the weights
   as they are.
+
+### The delta rule of many tokens
+
+Sixteen rows or more go through the rule a chunk of 32 at a time, as the
+kernel library's chunked kernel takes them. With `G` the running sum of a
+chunk's log decays and `S` the state before it,
+
+```text
+A = strictLower(beta_i e^(G_i - G_j) k_i.k_j)    T = (I + A)^-1
+P = lower(e^(G_i - G_j) q_i.k_j)
+U = T (beta v - beta e^G (S k))                  the chunk's updates
+O = scale (e^G (S q) + P U)                      its outputs
+S' = e^(G_last) S + sum_j e^(G_last - G_j) u_j k_j^T
+```
+
+and a workgroup owns 32 rows of one value head's state and walks the chunks
+in order.
+
+`T` and `P` do not read the state. The library's kernel makes them in every
+workgroup - four times a value head for this model's states of 128 rows,
+and the products `k.k` and `q.k` under them twice that, two value heads
+sharing a q/k head - and keeps `q`, `k` and both matrices in shared memory
+to do so. `gdn::rule` makes them once:
+
+- `prepKernel`, a workgroup a chunk and q/k head: the products `k.k` and
+  `q.k`, then `T` and `P` of each of the head's value heads, written as the
+  two binary16 halves into which a WMMA product splits an F32 operand.
+- `ruleKernel`, a workgroup a value head and 32 rows of its state: the
+  library's walk with a chunk's `T` and `P` loaded into lane registers, so
+  that shared memory holds `q`, `k` and the products' tiles only.
+
+Every sum is the library's in the library's order - the same tiles, the
+same splits of an operand, the same inversion - so the output and the state
+are the library's bit for bit, and what a micro-batch leaves does not depend
+on which of the two ran. The prepared matrices of the rows of one request
+(fewer than 2048) are 17 MB of scratch.
+
+Most of what this buys is room on the device rather than arithmetic. A
+workgroup's shared memory comes out of 128 KB that a pair of compute units
+shares, of which this device has 20, and its waves out of the pair's 64
+places for them - fewer where a wave holds many registers: a SIMD has 1536
+vector registers to give to its waves. A kernel of 256 threads therefore
+runs `min(128 KB / its shared memory, 4 floor(1536 / its registers) / 8)`
+workgroups on a pair. The library's kernel asks for 53.6 KB, so 40 of this
+model's 128 workgroups run at a time; the walk, at 42.4 KB and 224
+registers, runs 60. (Four on a pair need no more than 32 KB and 192
+registers, which is where the panel products of `WmmaProduct.h` are.) The
+rule takes a quarter less time, and a prefill of 32K tokens 2 % less.
 
 ### Sparse attention kernels
 
