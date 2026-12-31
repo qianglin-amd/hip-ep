@@ -444,11 +444,21 @@ __device__ inline float warpSum(float v) {
 }
 
 // Block t: a thread eight columns at a time.
+//
+// The kernel waits for memory - a token's rows are eleven places of it - and
+// needs few registers, so its waves would take every wave place of a SIMD.
+// With all of them taken it runs a sixth slower than with half to seven
+// eighths of them (measured on gfx11), at which it reads as fast as memory
+// gives. A SIMD holds as many waves as fit its registers: naming one the
+// kernel has no use for leaves it ten. No instruction is added.
 __global__ void __launch_bounds__(kThreads)
     combineKernel(const _Float16 *x, const float *wGate,
                   const _Float16 *projected, const float *weights,
                   const void *shared, bool sharedHalf, void *out, bool outHalf,
                   int64_t E, int kUsed) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  asm volatile("" : : : "v151");
+#endif
   __shared__ float sums[kThreads / 32];
   const int64_t t = blockIdx.x;
   const int tid = threadIdx.x;

@@ -354,6 +354,15 @@ stage that follows a large write pays for evicting it. So:
   kept in turn for it. What follows the low-rank blocks (their sums, the
   injection weights) is one more launch. The chain takes a fifth less than
   with a launch a stage, and a prefill of 32K tokens 3 % less.
+- A kernel that only waits for memory can have too many waves in flight. A
+  SIMD holds as many waves of a kernel as fit its registers, so a small
+  kernel takes every wave place of the device. The MoE block's combine
+  (`moe::combine`), which reads eleven rows a token, ran a sixth slower so
+  than with half to seven eighths of the places taken; it names a register
+  it has no use for, which leaves a SIMD ten of its waves, and reads as fast
+  as memory gives. The other small kernels of a pass (norms, routing, the
+  selection of pools) spend their time on arithmetic: fewer waves did
+  nothing for them or slowed them.
 - The head computes logits 512 rows at a time, and the dense attention's
   mask holds only the rows that kernel can be asked for, so neither grows
   with the micro-batch.
