@@ -6,7 +6,9 @@
 // One sequence of a Qwen4 model: its caches (attention keys and values, the
 // gated delta rule's convolution windows and states, PLE's convolution window
 // and the tokens its n-gram hashes read) and the forward pass over a batch of
-// new tokens, in micro-batches of at most maxBatch tokens.
+// new tokens, in micro-batches of at most maxBatch tokens. Others can be put
+// aside and taken up in turn, those that begin alike sharing the pages of
+// their caches (save(), restore()).
 //
 // With EngineOptions::draft the model's multi-token prediction (MTP) block
 // follows the sequence too, and generate() decodes a round at a time: the
@@ -19,6 +21,7 @@
 #define HIPEP_GGUF_QWEN4ENGINE_H
 
 #include "Dense.h"
+#include "DevicePool.h"
 #include "Dflash2Model.h"
 #include "HeadPick.h"
 #include "KvPages.h"
@@ -149,16 +152,35 @@ public:
   // kernel, the rest of the last tile masked.
   static constexpr int64_t kKeyTile = 256;
 
+  // Several sequences (Qwen4Sequence.cpp). save() puts the sequence aside as
+  // it stands, and goes on with it; restore() makes a saved one the engine's,
+  // in place of the one it has, any number of times. They take turns: one is
+  // the engine's at a time. What each then computes is, bit for bit, what it
+  // would have with no other beside it. Sequences that go on from one saved
+  // hold the pages of its positions together, and copy the one page they
+  // both write to; a page returns to the engine when the last sequence that
+  // holds it is gone. The states of the last position, which are no pages,
+  // are copied by both calls (about 75 MiB for Qwen4-35B).
+  struct Saved;
+  using SavedSequence = std::shared_ptr<const Saved>;
+  SavedSequence save();
+  void restore(const SavedSequence &saved);
+
   int64_t position() const { return position_; }
   int64_t context() const { return capacity_; }
   // The caches' pages: positions of one, bytes of one, how many the sequence
-  // has reached, and how many the context can come to.
+  // has reached, and how many the context can come to; of those reached, how
+  // many a saved sequence holds too; and of all sequences', how many there
+  // are, how many of them no one holds, and how many were made as copies.
   struct PageUse {
     int64_t positions, mapped, most;
     uint64_t bytes;
+    int64_t shared, allocated, spare, copied;
   };
   PageUse pageUse() const {
-    return {pages_->positions(), pages_->mapped(), pagesMost_, pages_->bytes()};
+    return {pages_->positions(), pages_->mapped(), pagesMost_,
+            pages_->bytes(),     pages_->shared(), pages_->allocated(),
+            pages_->spare(),     pages_->copied()};
   }
   hipStream_t stream() const { return stream_; }
 
@@ -411,6 +433,13 @@ private:
   int64_t signalBase_ = 0;
   // signalBase_ after a step graph's launches, as its capture left it.
   int64_t graphSignals_[kStepGraphs] = {};
+  // The first page as a graph's capture had it: a graph that attends densely
+  // reads that page's address, not the table. Another first page (a restored
+  // sequence's, or a copy) has its steps launched one by one.
+  void *graphFirst_[kStepGraphs] = {};
+  bool graphHolds(int v) const {
+    return graphExec_[v] && ((v & 1) != 0 || graphFirst_[v] == pages_->page(0));
+  }
   // Device memory, and pinned host memory, the dtor frees.
   std::vector<void *> allocations_, pinned_;
   void *allocBytes(size_t bytes, bool pinned);
@@ -458,9 +487,20 @@ private:
   }
   // Maps the pages of the positions before `upTo` and of those a round may
   // write past them (its pass's rows, the drafts after the rows it keeps),
-  // as far as the context goes. Before the work that writes them is queued.
+  // as far as the context goes, and makes those from position_ on the
+  // sequence's alone: nothing is written before it. Before the work that
+  // writes them is queued.
   static constexpr int64_t kPagesAhead = 4 * (kMaxDraft + 1);
   void reservePages(int64_t upTo);
+  // What a sequence has that is not in pages, as save() copies it: device
+  // memory whose bytes are the sequence's as it stands, or (`most`) of as
+  // many bytes as that can come to.
+  struct StatePart {
+    uint8_t *data;
+    int64_t bytes;
+  };
+  std::vector<StatePart> stateParts(bool most) const;
+  std::unique_ptr<DevicePool> states_; // the saved ones; made at the first
   std::vector<int64_t> slot_;
   float *pleState_ = nullptr;
 

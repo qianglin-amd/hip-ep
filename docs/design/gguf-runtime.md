@@ -35,6 +35,7 @@ hipep-gguf info     -m model-00001-of-00002.gguf
 hipep-gguf generate -m model.gguf --tokens 760,6722,314 | --prompt ids.txt
                     [-n 32] [-c 4096] [--kv-page 4096] [-b N]
                     [--draft 7 | --drafter drafter.gguf [--drafter-auto]]
+                    [--branch a.txt,b.txt [--turn 8] [--check]]
 hipep-gguf bench    -m model.gguf [-p 512] [-n 128] [-r 3] [-b N] [--prompt ids.txt]
                     [-c N] [--kv-page 4096]
                     [--draft 7 | --drafter drafter.gguf [--drafter-auto]] [--check]
@@ -70,6 +71,16 @@ logits.
 `--kv-page N` the positions a page of its caches holds (see
 [The caches in pages](#the-caches-in-pages)); both commands end by reporting
 how many pages the sequence mapped.
+
+`generate --branch a.txt,b.txt` runs the prompt once and goes on from it as
+several sequences, one for each file of token ids: that file's ids follow the
+prompt, and the sequences decode in turns of `--turn` steps (or rounds of
+drafts), each printed on a line of its own. They hold the pages of the
+prompt's caches together (see
+[Sequences that share pages](#sequences-that-share-pages)). With `--check`
+each is then run alone from an empty context: its tokens, the logits its first
+one is picked from and, without drafts, those after its last must be the same
+bit for bit, or the command fails.
 
 A split model is opened by its first shard; the others are found by name.
 `kld` reads the log-probabilities `llama-perplexity --kl-divergence-base`
@@ -107,7 +118,9 @@ a few percent more in total, and is the one to decide by.
 | `GgufFile` | GGUF metadata and tensor table over every shard, memory-mapped |
 | `Qwen4Model` | hyperparameters; each shard's data section uploaded as one allocation, tensors views of it |
 | `Qwen4Engine` | one sequence: its caches and the forward pass over micro-batches |
-| `KvPages`, `KvPageRows.h` | the caches' pages: the host's pool of them and the table of their addresses, and the device code that finds a row through it |
+| `Qwen4Sequence.cpp` | sequences put aside and taken up again (`save()`, `restore()`) |
+| `KvPages`, `KvPageRows.h` | the caches' pages: a sequence's pages, shared or its own, and the table of their addresses, and the device code that finds a row through it |
+| `DevicePool` | equal blocks of device memory with any number of owners each: the pages, and the saved sequences' states |
 | `Ops` | products by a weight: up to 8 rows by `Step` where it reads the weight; packed blocks by the K-quant kernels (MMVQ for up to 8 rows, MMQ for more), dense F32/F16/BF16 by the runtime's own GEMV or tiled kernel |
 | `Kernels` | the runtime's own kernels (`Kernels.h` lists them) |
 | `Moe` | the routed experts of many tokens, grouped by expert (`Moe.h`) |
@@ -220,7 +233,8 @@ A page is mapped when the sequence first comes within a round's rows of it
 queued), so a context costs the memory of the positions a sequence has
 reached, not of those it may reach: a context of 262144 positions starts as
 one page where it would otherwise be 10 GiB of caches before the first token.
-`reset()` zeroes the pages the last sequence reached and keeps them mapped.
+`reset()` zeroes the pages the last sequence reached and keeps them mapped,
+but for those a saved sequence holds too, which it lets go of.
 
 The pages' addresses are a table in device memory, and that table is all a
 kernel knows of where the caches are. A kernel that goes by position - the
@@ -266,6 +280,44 @@ What paging costs is those loads. A prompt of 32768 tokens over nine pages
 decodes, drafted or not, within the percent that two runs differ by, and to
 the same tokens; its prefill's sparse attention is 4 % slower, 0.4 % of the
 prefill.
+
+### Sequences that share pages
+
+`Qwen4Engine::save()` puts the sequence aside as it stands and `restore()`
+makes a saved one the engine's again, any number of times: a prompt that
+several sequences begin with is run once, a conversation goes back to the
+turn before, and several sequences are held at once and decoded in turns.
+
+What is in pages is shared, not copied. A page is a block of a `DevicePool`
+with any number of owners, and a saved sequence is one of them for each page
+of its positions. Nothing writes to a sequence before its last position, so
+only the page that position is in can be written by two that share it:
+`reservePages()`, which every pass goes through before its work is queued,
+gives the sequence a copy of each such page that it is not the only owner of
+(`KvPages::own`). A sequence that starts on a page's boundary copies none. The
+table then changes under work that may still be queued, so a call that
+changes an entry, and does not only add one, waits for the stream first. A
+page goes back to the pool when its last owner lets go of it.
+
+The rest of a sequence is of its last position alone and is copied by both
+calls: the delta rules' states with the terms their logs hold, the convolution
+windows, PLE's window, the streams the MTP block's next row reads, and the
+rows of a DFlash2 drafter's caches (which are not paged) its next block sees -
+up to 75 MiB, 10 more with a drafter. The logs are copied, not folded into the
+states, so a sequence folds where it would have. These states are why a
+sequence can go on only from where it was saved: its pages could be cut at any
+position, but not its states. Drafts that were pending are not saved; they are
+made again.
+
+A graph of a step that attends densely holds the first page's address, not
+the table's. Steps of a sequence with another first page are launched one by
+one, which takes as long.
+
+Measured with Qwen4-35B: after a prompt of 32768 tokens (8.6 s), three
+sequences of 42 to 51 tokens of their own have their first token in 74 to 82
+ms each, over eleven pages where three contexts of their own would be 27. A
+switch, both copies and the wait for them, takes 2 ms. The drafts kept are the
+same with a switch every round as with none.
 
 ### Routed experts of many tokens
 
@@ -877,7 +929,11 @@ The MTP block's own rows are not held to this: they only propose.
 soon as one token of a pass is not its step's.
 
 ## Limits
-- One sequence at a time; token ids in and logits out (no tokenizer yet).
+- Token ids in and logits out (no tokenizer yet). A pass is of one sequence:
+  several are held and share pages, but they run in turns, so together they
+  decode no faster than one does.
+- A sequence is restored where it was saved, not at an earlier position, and
+  only by the engine that saved it; saved sequences are in device memory.
 - The QSA kernels need gfx11 (wave32 WMMA) and Qwen4's shapes (D 256, 8
   query heads a KV head, pools of 4, a budget of at most 519 pools, 4 indexer
   heads of 128); other devices take scalar kernels for the same shapes. A
@@ -890,8 +946,8 @@ soon as one token of a pass is not its step's.
 - A page of the caches is a power of two of positions, at least the window
   dense attention reads and the pools a workgroup of the scores walks (4096
   for Qwen4-35B; another `--kv-page` is refused); pools are a power of two
-  of cells. Pages are mapped and never unmapped or moved: a sequence cannot
-  yet give back or share the pages of positions it drops.
+  of cells. Pages no sequence holds stay the engine's for the next that needs
+  one (`KvPages::trim` frees them).
 - A DFlash2 drafter must be of the model's width and vocabulary, with
   weights of types the K-quant kernels read (its selector's tables Q8_0),
   blocks of at most 8 tokens, a selector over at most 16 candidates a row,

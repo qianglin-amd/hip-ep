@@ -500,8 +500,9 @@ void Qwen4Engine::reset() {
     HIPEP_HIP(hipMemsetAsync(p, 0, Hv * Ds * Ds * 4, stream_));
   // Rows past the sequence are masked, but a masked row still meets a zero
   // weight: the pages the last sequence reached are zero again, as a page is
-  // when it is mapped.
-  pages_->zero(stream_);
+  // when it is mapped. Those a saved sequence holds too are left to it.
+  pages_->clear(stream_);
+  pages_->reserve(1, stream_);
   if (pleState_)
     HIPEP_HIP(hipMemsetAsync(
         pleState_, 0, (hp_.pleConv - 1) * hp_.pleNgram * hp_.hc * hp_.nEmbd * 4,
@@ -542,7 +543,9 @@ PagedRows Qwen4Engine::paged(int64_t offset, bool pools) const {
 }
 
 void Qwen4Engine::reservePages(int64_t upTo) {
-  pages_->reserve(std::min(upTo + kPagesAhead, capacity_), stream_);
+  const int64_t end = std::min(upTo + kPagesAhead, capacity_);
+  pages_->reserve(end, stream_);
+  pages_->own(position_, end, stream_);
 }
 
 void Qwen4Engine::admit(int64_t n) {
@@ -1675,6 +1678,7 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
     // set up before its capture; later steps replay its graph.
     const int v = (stepSelects_ ? 1 : 0) + (pick ? 2 : 0);
     if (!graphExec_[v] && oneTokenSteps_[v] > 0) {
+      graphFirst_[v] = pages_->page(0);
       HIPEP_HIP(hipStreamBeginCapture(stream_, hipStreamCaptureModeRelaxed));
       run(1, 0, /*oneToken=*/true, nullptr, nullptr, pick);
       HIPEP_HIP(hipStreamEndCapture(stream_, &graph_[v]));
@@ -1682,7 +1686,7 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
           hipGraphInstantiate(&graphExec_[v], graph_[v], nullptr, nullptr, 0));
       graphSignals_[v] = signalBase_;
     }
-    if (graphExec_[v]) {
+    if (graphHolds(v)) {
       HIPEP_HIP(hipGraphLaunch(graphExec_[v], stream_));
       signalBase_ = graphSignals_[v];
     } else

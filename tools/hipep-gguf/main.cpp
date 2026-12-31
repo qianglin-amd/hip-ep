@@ -11,6 +11,7 @@
 //                       [--prompt ids.txt] [--draft 7] [--drafter d.gguf]
 //   hipep-gguf generate -m model.gguf --tokens 1,2,3 | --prompt ids.txt
 //                       [-n 32] [-b N] [--draft 7] [--drafter d.gguf]
+//                       [--branch a.txt,b.txt [--turn 8] [--check]]
 //
 // `bench` prefills made-up token ids, or the first -p ids of --prompt (a text
 // file of decimal ids, as `llama-tokenize --ids` prints); `generate` the ids
@@ -33,6 +34,10 @@
 // `bench --check` also decodes a token at a time from each step's logits and
 // reports where the two sequences part and, with drafts, how far apart the
 // states they leave are.
+// `generate --branch` runs the prompt once and goes on from it as several
+// sequences, one for each file of ids: they hold the prompt's cache pages
+// together and decode in turns of --turn steps or rounds. --check then runs
+// each alone from an empty context and compares.
 // `kld` reads the log-probabilities llama-perplexity wrote with
 // --kl-divergence-base and compares this runtime's against them, as
 // llama-perplexity --kl-divergence does.
@@ -108,6 +113,16 @@ void usage() {
       "                      [--prompt ids.txt] [--draft 7] [--check]\n"
       "  hipep-gguf generate -m model.gguf --tokens 1,2,3 | --prompt ids.txt\n"
       "                      [-n 32] [-c 4096] [-b N] [--draft 7]\n"
+      "                      [--branch a.txt,b.txt [--turn 8] [--check]]\n"
+      "several sequences:\n"
+      "  --branch F,F...  generate: the ids of each file follow the prompt as\n"
+      "                   a sequence of its own; the prompt is run once, and\n"
+      "                   the sequences share the pages of its caches\n"
+      "  --turn N         steps, or rounds of drafts, a sequence decodes\n"
+      "                   before the next one's turn (8)\n"
+      "  --check          generate --branch: compare each with the same "
+      "tokens\n"
+      "                   run alone from an empty context\n"
       "drafted decoding:\n"
       "  --draft N        tokens drafted a round at most\n"
       "  --drafter F      drafts by the DFlash2 drafter F (a GGUF file), not\n"
@@ -608,24 +623,207 @@ int64_t promptBatch(int64_t tokens) {
   return rows;
 }
 
-int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
-                const Args &a) {
-  std::vector<int32_t> prompt;
-  if (a.options.count("prompt")) {
-    prompt = readTokenIds(a.get("prompt"));
-  } else {
-    std::stringstream ss(a.get("tokens"));
-    for (std::string item; std::getline(ss, item, ',');)
-      if (!item.empty())
-        prompt.push_back(static_cast<int32_t>(std::stol(item)));
-  }
-  if (prompt.empty())
-    throw std::runtime_error(
-        "generate needs --tokens id,id,... or --prompt ids.txt");
-  for (int32_t t : prompt)
+// The token ids of --prompt's file, or of --tokens.
+std::vector<int32_t> promptIds(const Args &a) {
+  if (a.options.count("prompt"))
+    return readTokenIds(a.get("prompt"));
+  std::vector<int32_t> ids;
+  std::stringstream ss(a.get("tokens"));
+  for (std::string item; std::getline(ss, item, ',');)
+    if (!item.empty())
+      ids.push_back(static_cast<int32_t>(std::stol(item)));
+  return ids;
+}
+
+void checkIds(const Qwen4Model &model, const std::vector<int32_t> &ids) {
+  for (int32_t t : ids)
     if (t < 0 || t >= model.hparams().nVocab)
       throw std::runtime_error("the prompt holds a token outside the "
                                "vocabulary");
+}
+
+// A sequence of `generate --branch`: the ids after the prompt, then what it
+// decodes.
+struct Branch {
+  std::string name;
+  std::vector<int32_t> ids, out;
+  std::vector<float> first; // the logits its first token is picked from
+  std::vector<float> last;  // without drafts: those after its last token
+  Qwen4Engine::SavedSequence at;
+  double firstMs = 0.0;
+  bool ended = false;
+};
+
+// The branch's own ids, after the prompt the engine holds.
+void enterBranch(Qwen4Engine &engine, Branch &b, int64_t n, int32_t eos) {
+  engine.decode(b.ids.data(), b.ids.size(), b.ids.size() - 1, b.first);
+  b.out.assign(1, argmax(b.first.data(), b.first.size()));
+  b.ended = b.out[0] == eos || n <= 1;
+}
+
+// `turns` steps or rounds more, up to n tokens.
+void continueBranch(Qwen4Engine &engine, Branch &b, int64_t turns, int64_t n,
+                    int32_t eos, bool drafts) {
+  std::vector<int32_t> round;
+  for (int64_t i = 0; i < turns && !b.ended; ++i) {
+    if (drafts)
+      engine.generate(b.out.back(), round);
+    else
+      round.assign(1, engine.greedy(b.out.back()));
+    for (int32_t t : round) {
+      b.out.push_back(t);
+      b.ended = t == eos || static_cast<int64_t>(b.out.size()) >= n;
+      if (b.ended)
+        break;
+    }
+  }
+  // A round of drafts may have run past the last token; a step has not.
+  if (b.ended && !drafts)
+    engine.decode(&b.out.back(), 1, 0, b.last);
+}
+
+int runBranches(const Qwen4Model &model, const Dflash2Model *drafter,
+                const Args &a, const std::vector<int32_t> &prompt) {
+  const int64_t n = a.getInt("n", 32);
+  const int64_t turn = std::max<int64_t>(1, a.getInt("turn", 8));
+  const int32_t eos = model.hparams().eos;
+  std::vector<Branch> branches;
+  int64_t longest = 0;
+  std::stringstream files(a.get("branch"));
+  for (std::string file; std::getline(files, file, ',');) {
+    if (file.empty())
+      continue;
+    Branch b;
+    b.name = file;
+    b.ids = readTokenIds(file);
+    if (b.ids.empty())
+      throw std::runtime_error("no token ids in " + file);
+    checkIds(model, b.ids);
+    longest = std::max(longest, static_cast<int64_t>(b.ids.size()));
+    branches.push_back(std::move(b));
+  }
+  if (branches.empty())
+    throw std::runtime_error("--branch needs files of token ids");
+  const int64_t P = static_cast<int64_t>(prompt.size());
+  EngineOptions o = engineOptions(a, drafter, P + longest + n + 1);
+  if (!a.options.count("b"))
+    o.maxBatch = promptBatch(std::max(P, longest));
+  const bool drafts = o.draft > 0;
+  Qwen4Engine engine(model, o);
+  const auto wait = [&] {
+    if (hipStreamSynchronize(engine.stream()) != hipSuccess)
+      throw std::runtime_error("the engine's stream failed");
+  };
+  std::vector<float> none;
+
+  auto start = std::chrono::steady_clock::now();
+  engine.decode(prompt.data(), P, P, none);
+  const double promptS = seconds(start);
+  const Qwen4Engine::SavedSequence root = engine.save();
+  for (Branch &b : branches) {
+    start = std::chrono::steady_clock::now();
+    engine.restore(root);
+    enterBranch(engine, b, n, eos);
+    b.firstMs = seconds(start) * 1e3;
+    if (!b.ended)
+      b.at = engine.save();
+  }
+  const Qwen4Engine::PageUse entered = engine.pageUse();
+
+  // Turns, until every sequence has ended. A sequence that has the engine is
+  // let go of as a saved one: its pages are then its own to write.
+  double switchS = 0.0;
+  int64_t switches = 0, tokens = 0;
+  start = std::chrono::steady_clock::now();
+  for (bool more = true; more;) {
+    more = false;
+    for (Branch &b : branches) {
+      if (b.ended)
+        continue;
+      auto t = std::chrono::steady_clock::now();
+      engine.restore(b.at);
+      b.at.reset();
+      wait();
+      switchS += seconds(t);
+      const size_t had = b.out.size();
+      continueBranch(engine, b, turn, n, eos, drafts);
+      tokens += static_cast<int64_t>(b.out.size() - had);
+      if (b.ended)
+        continue;
+      more = true;
+      t = std::chrono::steady_clock::now();
+      b.at = engine.save();
+      wait();
+      switchS += seconds(t);
+      ++switches;
+    }
+  }
+  const double decode = seconds(start);
+
+  for (const Branch &b : branches) {
+    for (size_t i = 0; i < b.out.size(); ++i)
+      std::printf("%s%d", i ? "," : "", b.out[i]);
+    std::printf("\n");
+  }
+  std::fprintf(stderr, "prompt: %lld tokens in %.3f s, once\n", (long long)P,
+               promptS);
+  for (const Branch &b : branches)
+    std::fprintf(stderr,
+                 "%s: %zu tokens after it, the first token in %.1f ms\n",
+                 b.name.c_str(), b.ids.size(), b.firstMs);
+  std::fprintf(stderr,
+               "%zu sequences in turns of %lld: %lld tokens at %.2f tokens/s "
+               "in all, %.2f ms a switch\n",
+               branches.size(), (long long)turn, (long long)tokens,
+               tokens > 0 ? tokens / decode : 0.0,
+               switches > 0 ? switchS * 1e3 / switches : 0.0);
+  std::fprintf(stderr,
+               "cache pages: %lld for the prompt and %zu sequences, of which "
+               "%lld are copies; %.1f MiB a page\n",
+               (long long)(entered.allocated - entered.spare), branches.size(),
+               (long long)entered.copied,
+               static_cast<double>(entered.bytes) / (1 << 20));
+  if (drafts)
+    printDraftStats(engine.draftStats(), tokens);
+  if (!a.options.count("check"))
+    return 0;
+
+  // Each alone: an empty context, the prompt, its own ids, its tokens.
+  bool all = true;
+  for (const Branch &b : branches) {
+    Branch alone;
+    alone.ids = b.ids;
+    engine.reset();
+    engine.decode(prompt.data(), P, P, none);
+    enterBranch(engine, alone, n, eos);
+    while (!alone.ended)
+      continueBranch(engine, alone, turn, n, eos, drafts);
+    size_t same = 0;
+    while (same < b.out.size() && same < alone.out.size() &&
+           b.out[same] == alone.out[same])
+      ++same;
+    const bool logits = b.first == alone.first && b.last == alone.last;
+    all = all && logits && same == b.out.size() && same == alone.out.size();
+    std::fprintf(stderr,
+                 "%s: %zu of %zu tokens are those it has alone, the logits of "
+                 "the first%s %s\n",
+                 b.name.c_str(), same, alone.out.size(),
+                 drafts ? "" : " and after the last",
+                 logits ? "bit for bit" : "DIFFER");
+  }
+  std::fprintf(stderr, "check: %s\n", all ? "ok" : "FAILED");
+  return all ? 0 : 1;
+}
+
+int runGenerate(const Qwen4Model &model, const Dflash2Model *drafter,
+                const Args &a) {
+  const std::vector<int32_t> prompt = promptIds(a);
+  if (prompt.empty())
+    throw std::runtime_error(
+        "generate needs --tokens id,id,... or --prompt ids.txt");
+  checkIds(model, prompt);
+  if (a.options.count("branch"))
+    return runBranches(model, drafter, a, prompt);
   const int64_t n = a.getInt("n", 32);
   EngineOptions o = engineOptions(a, drafter, prompt.size() + n + 1);
   if (!a.options.count("b"))
