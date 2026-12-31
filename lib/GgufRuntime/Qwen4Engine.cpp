@@ -398,7 +398,8 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     moeRows_ = alloc<int32_t>(hp_.nExpert * B);
     moeCounts_ = alloc<int32_t>(hp_.nExpert);
     moeRecords_ = alloc<int32_t>(moe::recordValues(B, kUsed, hp_.nExpert));
-    xn16_ = alloc<uint16_t>(B * hcE);
+    // mixAfterBlock holds the normed streams of two of its steps.
+    xn16_ = alloc<uint16_t>(std::max(B, 2 * std::min(B, kMixerRows)) * hcE);
     resUnit_ = alloc<uint16_t>(B * hcE);
     resScale_ = alloc<float>(B * hc);
     lo16_ = alloc<uint16_t>(B * hp_.hcLowRank);
@@ -823,20 +824,35 @@ void Qwen4Engine::mixAfterBlock(const Tensor &norm, const Tensor &downInject,
   }
   // kMixerRows at a time through the post-mix and both products: the normed
   // streams of that many rows are read again while they are near, and only
-  // the streams themselves pass through memory, as unit rows.
+  // the streams themselves pass through memory, as unit rows. The low-rank
+  // product of a step is too few blocks to fill the device, so it shares its
+  // launch with the gate product of the step before, whose normed streams
+  // are kept for it.
   HIPEP_PROFILE("hc.chain");
+  const int64_t lr = up.ne[0];
   uint16_t *unit = static_cast<uint16_t *>(resUnit_);
   const uint16_t *blk16 = static_cast<const uint16_t *>(blk16_);
-  for (int64_t t0 = 0; t0 < T; t0 += kMixerRows) {
+  uint16_t *cur16 = static_cast<uint16_t *>(cur16_);
+  uint16_t *xn[2] = {static_cast<uint16_t *>(xn16_),
+                     static_cast<uint16_t *>(xn16_) + kMixerRows * hc * E};
+  int64_t before = 0;
+  int side = 0;
+  for (int64_t t0 = 0; t0 < T; t0 += kMixerRows, side ^= 1) {
     const int64_t n = std::min(kMixerRows, T - t0);
     HIPEP_HIP(dense::postMixNorm(
         stream_, resHalf_ ? nullptr : res_ + t0 * hc * E, unit + t0 * hc * E,
         resScale_ + t0 * hc,
         blkHalf_ ? static_cast<const void *>(blk16 + t0 * E)
                  : static_cast<const void *>(blk_ + t0 * E),
-        blkHalf_, injw_ + t0 * hc, gamma, xn16_, n, hc, E, hp_.rmsEps));
-    halfMixRows(downInject, up, 0, t0, n, nullptr, injw_);
+        blkHalf_, injw_ + t0 * hc, gamma, xn[side], n, hc, E, hp_.rmsEps));
+    HIPEP_HIP(dense::hcDownWithUpMix(
+        stream_, xn[side], downInject.data, lo16_, injw_ + t0 * hc, hcPart_, n,
+        hc * E, downInject.ne[1], lr, 1.0f / static_cast<float>(hc), up.data,
+        xn[side ^ 1], cur16 + (t0 - before) * E, before, hc, E));
+    before = n;
   }
+  HIPEP_HIP(dense::hcUpMix(stream_, lo16_, up.data, xn[side ^ 1], nullptr,
+                           cur16 + (T - before) * E, before, hc, E, lr));
   resHalf_ = true;
   curHalf_ = true;
   curFloat_ = false;

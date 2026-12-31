@@ -84,6 +84,18 @@ hipError_t hcUpMix(hipStream_t s, const void *lo, const void *w, const void *xn,
                    float *out, void *out16, int64_t T, int64_t hc, int64_t E,
                    int64_t lowRank);
 
+// hcDown() of a step of a chain of rows, its first launch shared with
+// hcUpMix() of the step before it: lo [Tup, lowRank] and xnUp [Tup, hc, E]
+// into out16 [Tup, E] for the gate weight wUp. The low-rank product of a few
+// hundred rows is too few blocks to fill the device, and the gate product's
+// run beside them. lo is read by that launch and written after it, so the
+// two steps share one; Tup may be 0.
+hipError_t hcDownWithUpMix(hipStream_t s, const void *xn, const void *w,
+                           void *lo, float *injw, float *scratch, int64_t T,
+                           int64_t K, int64_t N, int64_t lowRank, float scale,
+                           const void *wUp, const void *xnUp, void *out16,
+                           int64_t Tup, int64_t hc, int64_t E);
+
 } // namespace hipep::gguf::dense
 
 #endif // HIPEP_GGUF_DENSE_H

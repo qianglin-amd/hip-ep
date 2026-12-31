@@ -336,10 +336,19 @@ stage that follows a large write pays for evicting it. So:
   the micro-batch at once.
 - The low-rank product has few weight rows and many K values, so whole-K
   blocks of a few hundred rows would be few and long. It is cut along K into
-  blocks whose partial sums meet in memory, which fills the device; the
-  columns past the low rank (the streams' injection weights) are four dot
-  products a token, computed apart rather than as a third tile of weight
-  rows.
+  blocks whose partial sums meet in memory; the columns past the low rank
+  (the streams' injection weights) are four dot products a token, computed
+  apart rather than as a third tile of weight rows.
+- Cut so, a step's low-rank product is still 48 blocks where the device
+  runs 80 such blocks at a time, and the launches of a stream run one after
+  another: the device is part idle for as long as those blocks last. Its
+  throughput grows with the waves in flight well past one a SIMD - a kernel
+  of plain arithmetic gets from 40 blocks of 256 threads two thirds of what
+  it gets from 160, and from 80 nine tenths. Smaller blocks, or more rows a
+  step, cost more than they fill. So the blocks share a launch with the gate
+  product of the step before (`hcMixKernel`), whose normed streams are kept
+  for it: the same blocks, side by side. The chain takes a tenth less, and
+  a prefill of 32K tokens 1 % less.
 - The head computes logits 512 rows at a time, and the dense attention's
   mask holds only the rows that kernel can be asked for, so neither grows
   with the micro-batch.
