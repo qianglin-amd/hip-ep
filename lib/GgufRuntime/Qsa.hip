@@ -546,8 +546,8 @@ __global__ void __launch_bounds__(64)
 
   const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int col = lane % 16, half = lane / 16;
-  const int64_t t0 = static_cast<int64_t>(blockIdx.x) * groupTokens;
-  const int64_t g = blockIdx.y;
+  const int64_t t0 = static_cast<int64_t>(blockIdx.y) * groupTokens;
+  const int64_t g = blockIdx.x;
   const int tokens = static_cast<int>(min<int64_t>(groupTokens, T - t0));
   const int64_t rFirst = *pos + t0, rLast = rFirst + tokens - 1;
   const int64_t rowStride = G * D;
@@ -857,7 +857,11 @@ hipError_t attend(hipStream_t s, const float *q, const PagedRows &kCache,
   if (vPool && useWmma() && budget <= kPairBudget) {
     const int groupTokens = alone ? 1 : 2;
     const int64_t groups = ceilDiv(T, groupTokens);
-    const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(G));
+    // Blocks start in the grid's x order, and a group's key heads read the
+    // same rows of both caches: they are that x, so those rows' pages are
+    // looked up and fetched by blocks in flight together. With the groups
+    // along x a micro-batch's attention takes a quarter longer.
+    const dim3 grid(static_cast<unsigned>(G), static_cast<unsigned>(groups));
     // A pass's rows leave the device room; a micro-batch's fill it.
     if (groups * G <= kAheadWorkgroups)
       hipLaunchKernelGGL(attendPairKernel<true>, grid, dim3(64), 0, s, q,

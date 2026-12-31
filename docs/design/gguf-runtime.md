@@ -371,6 +371,19 @@ stage that follows a large write pays for evicting it. So:
   as memory gives. The other small kernels of a pass (norms, routing, the
   selection of pools) spend their time on arithmetic: fewer waves did
   nothing for them or slowed them.
+- A launch's blocks start in the order of its grid, x first, and the blocks
+  in flight together share what they fetch: a row's pages are looked up
+  once, and what one block has read is near for the next. So a grid's x is
+  the index whose neighbours read the same rows. The sparse attention's
+  blocks are a group of tokens and a key head; with a group's heads along x
+  (they read the same rows of both caches) a 32K prefill's attention takes
+  a fifth less than with a head's groups there. The norm and rotation of
+  the heads takes a fifth less with a token's heads along x, and the delta
+  rule's steps a tenth less with a chunk's q/k heads along x in the launch
+  that prepares its chunks. Together a prefill of 32K tokens takes 3.6 %
+  less. Where a block's rows are its own (PLE's gate, the pooled values)
+  the order makes no difference. A dense product orders its blocks by the
+  same rule (`launchProduct`).
 - The head computes logits 512 rows at a time, and the dense attention's
   mask holds only the rows that kernel can be asked for, so neither grows
   with the micro-batch.

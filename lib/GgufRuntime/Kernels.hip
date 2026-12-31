@@ -1256,8 +1256,8 @@ __global__ void headNormRopeKernel(const float *src, int64_t srcTokenStride,
                                    float eps) {
   extern __shared__ float vals[];
   __shared__ float scratch[32];
-  const int64_t t = blockIdx.x;
-  const int64_t h = blockIdx.y;
+  const int64_t t = blockIdx.y;
+  const int64_t h = blockIdx.x;
   const int64_t pos0 = *posPtr;
   const int64_t row = dstAtPos ? pos0 + t : t;
   const float *x = src + t * srcTokenStride + h * srcHeadStride;
@@ -1679,8 +1679,11 @@ hipError_t headNormRope(hipStream_t s, const float *src, int64_t srcTokenStride,
   if (pages && (!dstAtPos || dst))
     return hipErrorInvalidValue;
   (void)hipGetLastError();
+  // Blocks start in the grid's x order: a token's heads, one run of memory,
+  // are that x. With the tokens there each block in flight is at another
+  // token's row, and many tokens take a quarter longer.
   hipLaunchKernelGGL(headNormRopeKernel,
-                     dim3(static_cast<unsigned>(T), static_cast<unsigned>(H)),
+                     dim3(static_cast<unsigned>(H), static_cast<unsigned>(T)),
                      dim3(kBlock), D * sizeof(float), s, src, srcTokenStride,
                      srcHeadStride, w, dst, pages ? *pages : PagedRows{}, dstF16,
                      dstAtPos, dstTokenStride, H, D, nRot, pos, base, eps);

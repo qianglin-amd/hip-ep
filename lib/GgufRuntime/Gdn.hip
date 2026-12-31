@@ -112,9 +112,12 @@ __device__ __forceinline__ void mmaSplit(Float8 &acc, int lane, Half16 aHi,
 }
 #endif
 
-// Block (chunk, q/k head): T and P of the chunk for each of the head's R
+// Block (q/k head, chunk): T and P of the chunk for each of the head's R
 // value heads. Waves are (side, ti, tc): side 0 makes the tile (ti, tc) of
-// k.k, side 1 of q.k; one wave a value head then inverts.
+// k.k, side 1 of q.k; one wave a value head then inverts. Blocks start in
+// the grid's x order and a chunk's heads read the same rows, so the heads
+// are its x: with the chunks there, a head's blocks would each be at other
+// rows, and the rule takes a tenth longer.
 template <int R>
 __global__ void __launch_bounds__(kThreads)
     prepKernel(const _Float16 *__restrict__ qkv,
@@ -124,8 +127,8 @@ __global__ void __launch_bounds__(kThreads)
                int headSizeV) {
 #if HIPEP_GGUF_WMMA_LAYOUT
   constexpr int DK = kDk;
-  const int chunk = static_cast<int>(blockIdx.x);
-  const int hq = static_cast<int>(blockIdx.y);
+  const int chunk = static_cast<int>(blockIdx.y);
+  const int hq = static_cast<int>(blockIdx.x);
   const int numHeadsV = numHeadsQk * R;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid % kLanes;
@@ -612,8 +615,8 @@ hipError_t rule(hipStream_t s, const void *qkv, const float *decay,
   auto *prepared = static_cast<_Float16 *>(prep);
   const int T = static_cast<int>(n), Hk = static_cast<int>(headsQk);
   const int Hv = static_cast<int>(headsV), D = static_cast<int>(headDim);
-  const dim3 chunkGrid(static_cast<unsigned>(chunksOf(n)),
-                       static_cast<unsigned>(Hk));
+  const dim3 chunkGrid(static_cast<unsigned>(Hk),
+                       static_cast<unsigned>(chunksOf(n)));
   (void)hipGetLastError();
   if (Hv == Hk)
     hipLaunchKernelGGL(prepKernel<1>, chunkGrid, dim3(kThreads), 0, s, rows,
