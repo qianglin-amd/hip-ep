@@ -14,6 +14,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace hipep::gguf::dense {
@@ -262,8 +263,7 @@ __global__ void __launch_bounds__(kThreads)
 
 // K values a block of the mixer's low-rank product takes. The product has
 // few weight rows and many K values, so whole-K blocks would be few and long;
-// cut along K, a step of a few hundred rows still fills the device, and the
-// segments' partial sums meet in memory.
+// it is cut along K, and the segments' partial sums meet in memory.
 constexpr int kSegment = 1024;
 // Columns past the low rank (the streams' injection weights).
 constexpr int kMaxInject = 8;
@@ -284,7 +284,8 @@ hcDownPart(_Float16 (*panel)[kRows][kStage], const Place &at, int x,
                     weightRow<Q80>(w, n, K) +
                         segment * (kSegment / 256) * Q80::kBlockBytes,
                     true, kSegment, acc);
-  float *dst = part + (static_cast<int64_t>(segment) * T + at.row0) * lowRank + n;
+  float *dst =
+      part + (static_cast<int64_t>(segment) * T + at.row0) * lowRank + n;
 #pragma unroll
   for (int f = 0; f < 8; ++f) {
 #pragma unroll
@@ -298,8 +299,9 @@ hcDownPart(_Float16 (*panel)[kRows][kStage], const Place &at, int x,
 #endif
 
 // A thread: eight values of lo, the segments' partial sums scaled and SiLU'd.
-__global__ void hcLowRankKernel(const float *part, _Float16 *lo, int64_t count,
-                                int segments, float scale) {
+__device__ __forceinline__ void hcLowRankPart(const float *part, _Float16 *lo,
+                                              int64_t count, int segments,
+                                              float scale) {
   const int64_t i =
       (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
   if (i >= count)
@@ -318,12 +320,12 @@ __global__ void hcLowRankKernel(const float *part, _Float16 *lo, int64_t count,
   __builtin_memcpy(lo + i, &h, sizeof(h));
 }
 
-// Block t: the `rows` weight rows at w against token t's row, a thread one
+// A block: the `rows` weight rows at w against token t's row, a thread one
 // Q8_0 block (32 values) of each; 2 * sigmoid of the scaled products.
-__global__ void hcInjectKernel(const _Float16 *xn, const uint8_t *w,
-                               float *injw, int K, int rows, float scale) {
-  __shared__ float sums[kMaxInject][32];
-  const int64_t t = blockIdx.x;
+__device__ __forceinline__ void hcInjectPart(float (*sums)[32], int64_t t,
+                                             const _Float16 *xn,
+                                             const uint8_t *w, float *injw,
+                                             int K, int rows, float scale) {
   const int tid = threadIdx.x;
   _Float16 x[32];
   __builtin_memcpy(x, xn + t * K + tid * 32, sizeof(x));
@@ -350,6 +352,21 @@ __global__ void hcInjectKernel(const _Float16 *xn, const uint8_t *w,
   for (int wave = 0; wave < static_cast<int>(blockDim.x) / 32; ++wave)
     total += sums[tid][wave];
   injw[t * rows + tid] = 2.0f * sigmoid(total * scale);
+}
+
+// What follows a step's low-rank blocks, as one grid: blocks [0, lowBlocks)
+// sum their partial sums into lo, and block lowBlocks + t makes token t's
+// injection weights.
+__global__ void hcLowInjectKernel(const float *part, _Float16 *lo,
+                                  int64_t count, int segments, float scale,
+                                  int lowBlocks, const _Float16 *xn,
+                                  const uint8_t *w, float *injw, int K,
+                                  int rows) {
+  __shared__ float sums[kMaxInject][32];
+  if (static_cast<int>(blockIdx.x) < lowBlocks)
+    hcLowRankPart(part, lo, count, segments, scale);
+  else
+    hcInjectPart(sums, blockIdx.x - lowBlocks, xn, w, injw, K, rows, scale);
 }
 
 #if HIPEP_GGUF_WMMA_LAYOUT
@@ -413,42 +430,34 @@ hcUpMixPart(_Float16 (*panel)[kRows][kStage], const Place &at, int x,
 }
 #endif
 
-// A mixer's two products as one grid. Rows [0, downTiles) of it are the
-// low-rank blocks of rows xn [T], those of x past them having nothing to do;
-// the rows after them are the gate blocks of rows lo and xnUp [Tup]. The
-// low-rank product of a few hundred rows is few blocks, which leave much of
-// the device idle, and the gate product's fill it.
-__global__ void __launch_bounds__(kThreads)
-    hcMixKernel(const _Float16 *xn, const uint8_t *wDown, float *part, int T,
-                int K, int lowRank, int downTiles, const _Float16 *lo,
-                const uint8_t *wUp, const _Float16 *xnUp, float *out,
-                _Float16 *out16, int Tup, int E) {
-#if HIPEP_GGUF_WMMA_LAYOUT
-  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
-  const int x = blockIdx.x, y = blockIdx.y;
-  if (y < downTiles) {
-    if (x < lowRank / kRows * (K / kSegment))
-      hcDownPart(panel, Place(T, y, 0), x, xn, wDown, part, T, K, lowRank);
-    return;
-  }
-  hcUpMixPart(panel, Place(Tup, y - downTiles, 0), x, lo, wUp, xnUp, out, out16,
-              lowRank, E);
-#else
-  __builtin_trap(); // launched only where mixes() holds
-#endif
-}
+// The rows of a mixer's post-mix, as a kernel takes them.
+struct PostMix {
+  const float *res;
+  _Float16 *unit;
+  float *scale;
+  const void *block;
+  const float *injw;
+  const float *gamma;
+  _Float16 *xn;
+  int T;
+  bool blockHalf;
+  float eps;
+};
 
-// Block (t, s): one stream's row, a thread eight values of it, kept in
-// registers between the add and the norm. The row is read from `res`, or,
-// when that is null, from its unit row and scale, which the block then
-// replaces: every thread has read the scale when the barrier passes.
-__global__ void postMixNormKernel(const float *res, _Float16 *unit,
-                                  float *scale, const void *block,
-                                  bool blockHalf, const float *injw,
-                                  const float *gamma, _Float16 *xn, int hc,
-                                  int E, float eps) {
-  __shared__ float sums[32];
-  const int64_t ts = blockIdx.x; // t * hc + s
+// A block: row ts = t * hc + s, one stream's, a thread eight values of it,
+// kept in registers between the add and the norm. The row is read from
+// `res`, or, when that is null, from its unit row and scale, which the block
+// then replaces: every thread has read the scale when the barrier passes.
+__device__ __forceinline__ void postMixNormPart(float *sums, int64_t ts,
+                                                const PostMix &p, int hc,
+                                                int E) {
+  const float *res = p.res;
+  _Float16 *unit = p.unit, *xn = p.xn;
+  float *scale = p.scale;
+  const void *block = p.block;
+  const bool blockHalf = p.blockHalf;
+  const float *injw = p.injw, *gamma = p.gamma;
+  const float eps = p.eps;
   const int64_t t = ts / hc, s = ts % hc;
   const int tid = threadIdx.x, e = tid * 8;
   Float8 v, b, g;
@@ -497,6 +506,69 @@ __global__ void postMixNormKernel(const float *res, _Float16 *unit,
   for (int i = 0; i < 8; ++i)
     h[i] = saturate(v[i]);
   __builtin_memcpy(xn + ts * E + e, &h, sizeof(h));
+}
+
+// Block ts of E / 8 threads.
+__global__ void postMixNormKernel(PostMix p, int hc, int E) {
+  __shared__ float sums[32];
+  postMixNormPart(sums, blockIdx.x, p, hc, E);
+}
+
+// The rows of its low-rank blocks and of its gate blocks.
+struct Down {
+  const _Float16 *xn;
+  const uint8_t *w;
+  float *part;
+  int T, K;
+};
+struct UpMix {
+  const _Float16 *lo;
+  const uint8_t *w;
+  const _Float16 *xn;
+  float *out;
+  _Float16 *out16;
+  int T;
+};
+
+// A mixer's blocks of three kinds as one grid, each kind over rows of its
+// own. A stream's launches run one after another, and each kind alone
+// leaves part of the device idle: the low-rank product of a few hundred rows
+// is few blocks, and the post-mix waits for memory.
+//
+// Of the grid's rows, `productRows` hold a row tile's products, every
+// `period`th row from the first: the low-rank blocks of down.T rows (those of
+// x past them have nothing to do), then the gate blocks of up.T rows. The
+// other rows of the grid are post-mix blocks of post.T rows, a block a
+// stream's row; they lie between the product rows so that both kinds are in
+// flight together.
+__global__ void __launch_bounds__(kThreads)
+    hcMixKernel(PostMix post, Down down, UpMix up, int lowRank, int hc, int E,
+                int productRows, int period) {
+#if HIPEP_GGUF_WMMA_LAYOUT
+  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
+  const int x = blockIdx.x, y = blockIdx.y;
+  if (y % period != 0 || y / period >= productRows) {
+    const int64_t ts =
+        static_cast<int64_t>(y - min(y / period + 1, productRows)) *
+            gridDim.x +
+        x;
+    if (ts < static_cast<int64_t>(post.T) * hc)
+      postMixNormPart(reinterpret_cast<float *>(panel), ts, post, hc, E);
+    return;
+  }
+  const int tile = y / period, downTiles = (down.T + kRows - 1) / kRows;
+  if (tile < downTiles) {
+    if (x < lowRank / kRows * (down.K / kSegment))
+      hcDownPart(panel, Place(down.T, tile, 0), x, down.xn, down.w, down.part,
+                 down.T, down.K, lowRank);
+    return;
+  }
+  if (x < E / 32)
+    hcUpMixPart(panel, Place(up.T, tile - downTiles, 0), x, up.lo, up.w, up.xn,
+                up.out, up.out16, lowRank, E);
+#else
+  __builtin_trap(); // launched only where mixes() holds
+#endif
 }
 
 // A thread: sixteen values of an F32 (`wide`) or BF16 weight as binary16,
@@ -639,21 +711,6 @@ hipError_t swiglu(hipStream_t s, const void *act, const void *gate,
   return hipGetLastError();
 }
 
-hipError_t postMixNorm(hipStream_t s, const float *res, void *unit,
-                       float *scale, const void *block, bool blockHalf,
-                       const float *injw, const float *gamma, void *xn,
-                       int64_t T, int64_t hc, int64_t E, float eps) {
-  if (E % 256 != 0 || E > 8192)
-    return hipErrorInvalidValue;
-  (void)hipGetLastError();
-  hipLaunchKernelGGL(postMixNormKernel, dim3(static_cast<unsigned>(T * hc)),
-                     dim3(static_cast<unsigned>(E / 8)), 0, s, res,
-                     static_cast<_Float16 *>(unit), scale, block, blockHalf,
-                     injw, gamma, static_cast<_Float16 *>(xn),
-                     static_cast<int>(hc), static_cast<int>(E), eps);
-  return hipGetLastError();
-}
-
 hipError_t streamRows(hipStream_t s, const void *unit, const float *scale,
                       float *res, int64_t T, int64_t hc, int64_t E) {
   if (E % 256 != 0 || E > 8192)
@@ -670,73 +727,71 @@ int64_t hcDownScratch(int64_t T, int64_t K, int64_t lowRank) {
   return K / kSegment * T * lowRank;
 }
 
-namespace {
-
-// hcMixKernel over the low-rank blocks of rows xn [T] and the gate blocks of
-// rows lo and xnUp [Tup]; either may be none.
-void launchHcMix(hipStream_t s, const void *xn, const uint8_t *wDown,
-                 float *part, int64_t T, int64_t K, int64_t lowRank,
-                 const void *lo, const void *wUp, const void *xnUp, float *out,
-                 void *out16, int64_t Tup, int64_t E) {
-  const unsigned down =
-      T > 0 ? tiles(lowRank, kRows) * static_cast<unsigned>(K / kSegment) : 0;
-  const unsigned up = Tup > 0 ? tiles(E, 32) : 0;
-  hipLaunchKernelGGL(
-      hcMixKernel,
-      dim3(down > up ? down : up, tiles(T, kRows) + tiles(Tup, kRows)),
-      dim3(kThreads), 0, s, static_cast<const _Float16 *>(xn), wDown, part,
-      static_cast<int>(T), static_cast<int>(K), static_cast<int>(lowRank),
-      static_cast<int>(tiles(T, kRows)), static_cast<const _Float16 *>(lo),
-      static_cast<const uint8_t *>(wUp), static_cast<const _Float16 *>(xnUp),
-      out, static_cast<_Float16 *>(out16), static_cast<int>(Tup),
-      static_cast<int>(E));
-}
-
-} // namespace
-
-hipError_t hcDown(hipStream_t s, const void *xn, const void *w, void *lo,
-                  float *injw, float *scratch, int64_t T, int64_t K, int64_t N,
-                  int64_t lowRank, float scale) {
-  return hcDownWithUpMix(s, xn, w, lo, injw, scratch, T, K, N, lowRank, scale,
-                         nullptr, nullptr, nullptr, 0, 0, 0);
-}
-
-hipError_t hcDownWithUpMix(hipStream_t s, const void *xn, const void *w,
-                           void *lo, float *injw, float *scratch, int64_t T,
-                           int64_t K, int64_t N, int64_t lowRank, float scale,
-                           const void *wUp, const void *xnUp, void *out16,
-                           int64_t Tup, int64_t hc, int64_t E) {
-  const int64_t inject = N - lowRank;
-  if (!reads(kQ8_0, K) || K % kSegment != 0 || K / 32 > 1024 ||
-      lowRank % kRows != 0 || inject < 0 || inject > kMaxInject ||
-      (inject > 0 && !injw) || !scratch || T <= 0 ||
-      (Tup > 0 && !mixes(hc, E, lowRank)))
+hipError_t mixerStep(hipStream_t s, const Mixer &m, const PostMixRows &post,
+                     const DownRows &down, const UpMixRows &up) {
+  const int64_t K = m.hc * m.E, inject = m.N - m.lowRank;
+  if (!mixes(m.hc, m.E, m.lowRank) || post.T < 0 || down.T < 0 || up.T < 0)
     return hipErrorInvalidValue;
-  const int segments = static_cast<int>(K / kSegment);
-  const uint8_t *weight = static_cast<const uint8_t *>(w);
-  (void)hipGetLastError();
-  launchHcMix(s, xn, weight, scratch, T, K, lowRank, lo, wUp, xnUp, nullptr,
-              out16, Tup, E);
-  hipLaunchKernelGGL(hcLowRankKernel, dim3(tiles(T * lowRank, 8 * 256)),
-                     dim3(256), 0, s, scratch, static_cast<_Float16 *>(lo),
-                     T * lowRank, segments, scale);
-  if (inject > 0)
-    hipLaunchKernelGGL(hcInjectKernel, dim3(static_cast<unsigned>(T)),
-                       dim3(static_cast<unsigned>(K / 32)), 0, s,
-                       static_cast<const _Float16 *>(xn),
-                       weight + lowRank * (K / 32) * 34, injw,
-                       static_cast<int>(K), static_cast<int>(inject), scale);
-  return hipGetLastError();
-}
-
-hipError_t hcUpMix(hipStream_t s, const void *lo, const void *w, const void *xn,
-                   float *out, void *out16, int64_t T, int64_t hc, int64_t E,
-                   int64_t lowRank) {
-  if (!mixes(hc, E, lowRank))
+  if (down.T > 0 &&
+      (!reads(kQ8_0, K) || K % kSegment != 0 || K / 32 > 1024 || inject < 0 ||
+       inject > kMaxInject || (inject > 0 && !down.injw) || !m.scratch))
     return hipErrorInvalidValue;
+  const int hc = static_cast<int>(m.hc), E = static_cast<int>(m.E);
+  const int lowRank = static_cast<int>(m.lowRank);
   (void)hipGetLastError();
-  launchHcMix(s, nullptr, nullptr, nullptr, 0, 0, lowRank, lo, w, xn, out,
-              out16, T, E);
+
+  PostMix p{post.res,
+            static_cast<_Float16 *>(post.unit),
+            post.scale,
+            post.block,
+            post.injw,
+            m.gamma,
+            static_cast<_Float16 *>(post.xn),
+            static_cast<int>(post.T),
+            post.blockHalf,
+            m.eps};
+  // A post-mix block is E / 8 threads. Where that is not the products'
+  // block, the post-mix is a launch of its own.
+  if (p.T > 0 && E / 8 != kThreads) {
+    hipLaunchKernelGGL(postMixNormKernel, dim3(static_cast<unsigned>(p.T * hc)),
+                       dim3(static_cast<unsigned>(E / 8)), 0, s, p, hc, E);
+    p.T = 0;
+  }
+  const uint8_t *wDown = static_cast<const uint8_t *>(m.down);
+  const unsigned downBlocks =
+      down.T > 0 ? tiles(lowRank, kRows) * static_cast<unsigned>(K / kSegment)
+                 : 0;
+  const unsigned width = std::max(downBlocks, tiles(E, 32));
+  const unsigned productRows = tiles(down.T, kRows) + tiles(up.T, kRows);
+  const unsigned postRows = tiles(static_cast<int64_t>(p.T) * hc, width);
+  if (productRows + postRows > 0) {
+    // The product rows spread evenly among the post-mix rows.
+    const unsigned period =
+        productRows > 0 ? (productRows + postRows) / productRows : 1;
+    hipLaunchKernelGGL(
+        hcMixKernel, dim3(width, productRows + postRows), dim3(kThreads), 0, s,
+        p,
+        Down{static_cast<const _Float16 *>(down.xn), wDown, m.scratch,
+             static_cast<int>(down.T), static_cast<int>(K)},
+        UpMix{static_cast<const _Float16 *>(up.lo),
+              static_cast<const uint8_t *>(m.up),
+              static_cast<const _Float16 *>(up.xn), up.out,
+              static_cast<_Float16 *>(up.out16), static_cast<int>(up.T)},
+        lowRank, hc, E, static_cast<int>(productRows),
+        static_cast<int>(period));
+  }
+  if (down.T > 0) {
+    const unsigned threads = static_cast<unsigned>(K / 32);
+    const unsigned lowBlocks = tiles(down.T * lowRank, 8 * threads);
+    hipLaunchKernelGGL(
+        hcLowInjectKernel,
+        dim3(lowBlocks + (inject > 0 ? static_cast<unsigned>(down.T) : 0)),
+        dim3(threads), 0, s, m.scratch, static_cast<_Float16 *>(down.lo),
+        down.T * lowRank, static_cast<int>(K / kSegment), m.downScale,
+        static_cast<int>(lowBlocks), static_cast<const _Float16 *>(down.xn),
+        wDown + lowRank * (K / 32) * 34, down.injw, static_cast<int>(K),
+        static_cast<int>(inject));
+  }
   return hipGetLastError();
 }
 

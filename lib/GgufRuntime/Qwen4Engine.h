@@ -18,6 +18,7 @@
 #ifndef HIPEP_GGUF_QWEN4ENGINE_H
 #define HIPEP_GGUF_QWEN4ENGINE_H
 
+#include "Dense.h"
 #include "Dflash2Model.h"
 #include "HeadPick.h"
 #include "KvPages.h"
@@ -230,6 +231,10 @@ private:
   void checkWaits();
   void halfMixRows(const Tensor &downInject, const Tensor &up, int64_t xnRow,
                    int64_t t0, int64_t n, float *out, float *injw);
+  // A halfMixer as Dense.h takes it; gamma may be null where no post-mix is
+  // asked for.
+  dense::Mixer mixer(const float *gamma, const Tensor &downInject,
+                     const Tensor &up) const;
   // A hyper-connection mixer; `normed`: the streams' grouped norm is already
   // held (a fused post-mix wrote it).
   void hcMix(const float *res, const Tensor &norm, const Tensor &downInject,

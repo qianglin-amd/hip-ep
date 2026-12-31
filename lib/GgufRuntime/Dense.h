@@ -52,49 +52,72 @@ hipError_t swiglu(hipStream_t s, const void *act, const void *gate,
 // The streams of many tokens pass through memory at every block, so between
 // the mixers they are kept in half the bytes: `unit` [T, hc, E], each
 // stream's row over its RMS in binary16, and `scale` [T, hc], the RMS.
-//
-// streams += block [T, E] * injw [T, hc], then the grouped RMSNorm of the new
-// streams (gain row s of gamma [hc, E] for stream s) as binary16 into
-// xn [T, hc, E]. The streams are read from res [T, hc, E] (F32), or from unit
-// and scale when res is null, and written to unit and scale; block is
-// binary16 when blockHalf, else F32.
-hipError_t postMixNorm(hipStream_t s, const float *res, void *unit,
-                       float *scale, const void *block, bool blockHalf,
-                       const float *injw, const float *gamma, void *xn,
-                       int64_t T, int64_t hc, int64_t E, float eps);
 
 // res [T, hc, E] = unit * scale.
 hipError_t streamRows(hipStream_t s, const void *unit, const float *scale,
                       float *res, int64_t T, int64_t hc, int64_t E);
 
-// A mixer's low-rank product: column c of xn [T, K] * w^T, w [N, K] Q8_0,
-// times `scale`, is SiLU'd into lo [T, lowRank] (binary16) for c < lowRank and
-// made 2 * sigmoid into injw [T, N - lowRank] (F32) past it. `scratch` holds
-// hcDownScratch() floats.
+// A mixer of hc streams of E values: the gains of its norm, gamma [hc, E];
+// its low-rank weight, down [N, hc * E] Q8_0, whose product is scaled by
+// downScale; its gate weight, up [hc * E, lowRank] Q8_0; and scratch of
+// hcDownScratch() floats for the rows of one low-rank product.
+struct Mixer {
+  const float *gamma;
+  const void *down;
+  const void *up;
+  float *scratch;
+  int64_t hc, E, N, lowRank;
+  float eps, downScale;
+};
 int64_t hcDownScratch(int64_t T, int64_t K, int64_t lowRank);
-hipError_t hcDown(hipStream_t s, const void *xn, const void *w, void *lo,
-                  float *injw, float *scratch, int64_t T, int64_t K, int64_t N,
-                  int64_t lowRank, float scale);
 
-// A mixer's gate and stream mix: gate [T, hc * E] = lo [T, lowRank] * w^T for
-// w [hc * E, lowRank] Q8_0, never stored; the mean over the streams of
-// xn * sigmoid(gate) is written as binary16 to out16 [T, E] and, unless out
-// is null, as F32 to out.
-hipError_t hcUpMix(hipStream_t s, const void *lo, const void *w, const void *xn,
-                   float *out, void *out16, int64_t T, int64_t hc, int64_t E,
-                   int64_t lowRank);
+// The rows of a mixer's three stages; a stage of no rows (T = 0) is left out.
+//
+// The post-mix: streams += block [T, E] * injw [T, hc], then the grouped
+// RMSNorm of the new streams (gain row s for stream s) as binary16 into
+// xn [T, hc, E]. The streams are read from res [T, hc, E] (F32), or from unit
+// and scale when res is null, and written to unit and scale; block is
+// binary16 when blockHalf, else F32.
+struct PostMixRows {
+  const float *res;
+  void *unit;
+  float *scale;
+  const void *block;
+  bool blockHalf;
+  const float *injw;
+  void *xn;
+  int64_t T;
+};
+// The low-rank product: column c of xn [T, hc * E] * down^T, scaled, is
+// SiLU'd into lo [T, lowRank] (binary16) for c < lowRank and made
+// 2 * sigmoid into injw [T, N - lowRank] (F32) past it.
+struct DownRows {
+  const void *xn;
+  void *lo;
+  float *injw;
+  int64_t T;
+};
+// The gate and the stream mix: gate [T, hc * E] = lo [T, lowRank] * up^T,
+// never stored; the mean over the streams of xn * sigmoid(gate) is written
+// as binary16 to out16 [T, E] and, unless out is null, as F32 to out.
+struct UpMixRows {
+  const void *lo;
+  const void *xn;
+  float *out;
+  void *out16;
+  int64_t T;
+};
 
-// hcDown() of a step of a chain of rows, its first launch shared with
-// hcUpMix() of the step before it: lo [Tup, lowRank] and xnUp [Tup, hc, E]
-// into out16 [Tup, E] for the gate weight wUp. The low-rank product of a few
-// hundred rows is too few blocks to fill the device, and the gate product's
-// run beside them. lo is read by that launch and written after it, so the
-// two steps share one; Tup may be 0.
-hipError_t hcDownWithUpMix(hipStream_t s, const void *xn, const void *w,
-                           void *lo, float *injw, float *scratch, int64_t T,
-                           int64_t K, int64_t N, int64_t lowRank, float scale,
-                           const void *wUp, const void *xnUp, void *out16,
-                           int64_t Tup, int64_t hc, int64_t E);
+// The three stages, each over rows of its own, their blocks in one launch;
+// what the low-rank product leaves in lo and injw is written by a second
+// launch after it, so a gate product of the same call reads the lo of
+// before. A stream's launches run one after another, and each stage alone
+// leaves part of the device idle - the low-rank product of a few hundred
+// rows is few blocks, the post-mix waits for memory - so a chain of steps
+// gives a call the post-mix of one step, the low-rank product of the step
+// before it and the gate product of the step before that.
+hipError_t mixerStep(hipStream_t s, const Mixer &m, const PostMixRows &post,
+                     const DownRows &down, const UpMixRows &up);
 
 } // namespace hipep::gguf::dense
 

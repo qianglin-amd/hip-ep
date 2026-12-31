@@ -314,9 +314,9 @@ stage that follows a large write pays for evicting it. So:
   stay near, so the weight is read once, and to the weight otherwise.
 - A mixer runs with the post-mix before it, a few hundred rows at a time:
   add the block's output to the streams, norm them, the low-rank product, the
-  gate product and the mix. The normed streams of that many rows are read
-  three times while they are near and never reach memory; only the streams
-  themselves pass through it, once.
+  gate product and the mix (`dense::mixerStep`). The normed streams of that
+  many rows are read three times while they are near and never reach memory;
+  only the streams themselves pass through it, once.
 - The streams are the largest rows a layer moves, and every block reads and
   writes all of them. Between two such mixers they are kept in half the
   bytes: each stream's row over its RMS, as binary16, and the RMS. The norm
@@ -345,10 +345,15 @@ stage that follows a large write pays for evicting it. So:
   throughput grows with the waves in flight well past one a SIMD - a kernel
   of plain arithmetic gets from 40 blocks of 256 threads two thirds of what
   it gets from 160, and from 80 nine tenths. Smaller blocks, or more rows a
-  step, cost more than they fill. So the blocks share a launch with the gate
-  product of the step before (`hcMixKernel`), whose normed streams are kept
-  for it: the same blocks, side by side. The chain takes a tenth less, and
-  a prefill of 32K tokens 1 % less.
+  step, cost more than they fill. The post-mix leaves the device part idle
+  too, waiting for memory. So one launch (`hcMixKernel`) holds blocks of all
+  three stages, each over rows of its own: the post-mix of one step, the
+  low-rank product of the step before it and the gate product of the step
+  before that - the same blocks, side by side, the post-mix rows of the grid
+  between the products'. The normed streams of three steps of 256 rows are
+  kept in turn for it. What follows the low-rank blocks (their sums, the
+  injection weights) is one more launch. The chain takes a fifth less than
+  with a launch a stage, and a prefill of 32K tokens 3 % less.
 - The head computes logits 512 rows at a time, and the dense attention's
   mask holds only the rows that kernel can be asked for, so neither grows
   with the micro-batch.
