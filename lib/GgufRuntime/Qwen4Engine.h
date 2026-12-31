@@ -516,7 +516,7 @@ private:
   bool blkHalf_ = false;
   int32_t *moeRows_ = nullptr, *moeCounts_ = nullptr, *moeRecords_ = nullptr;
   float *pleEmb_ = nullptr, *pleKey_ = nullptr, *pleValue_ = nullptr,
-        *pleQuery_ = nullptr, *pleGated_ = nullptr, *pleConv_ = nullptr;
+        *pleQuery_ = nullptr, *pleGated_ = nullptr;
   float *logits_ = nullptr; // [logitRows_, nVocab]
   int64_t logitRows_ = 1;
 

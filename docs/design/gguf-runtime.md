@@ -334,6 +334,14 @@ stage that follows a large write pays for evicting it. So:
   output, and the norm the rule's, while they are near. The steps are whole
   chunks of the chunked rule, which therefore computes what it would over
   the micro-batch at once.
+- PLE's stages after its projections (three norms, the gate, the
+  convolution and the sum into the streams) run 128 rows at a time for the
+  same reason: of what they read and write, only the keys, the values and
+  the streams pass through memory, once. Its convolution takes a thread a
+  value where a step's rows cover its state, as the delta rule's does, and
+  a thread a channel for fewer rows or a speculative pass; the outputs and
+  the state are the same bit for bit either way. Together that is less than
+  half the time of whole micro-batches a stage.
 - The low-rank product has few weight rows and many K values, so whole-K
   blocks of a few hundred rows would be few and long. It is cut along K into
   blocks whose partial sums meet in memory; the columns past the low rank

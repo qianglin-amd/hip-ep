@@ -54,6 +54,8 @@ constexpr int64_t kGroupedMoeTokens = 32;
 // (Qwen4Engine::mixAfterBlock).
 constexpr int64_t kMixerRows = 384;
 constexpr int64_t kChainRows = 256;
+// Rows the PLE takes at a time after its projections (Qwen4Engine::ple).
+constexpr int64_t kPleRows = 128;
 // Rows the gated delta rule takes at a time between its projections
 // (Qwen4Engine::gatedDeltaRule); whole chunks of the chunked rule.
 constexpr int64_t kRuleRows = 1024;
@@ -447,7 +449,6 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model &model, const EngineOptions &options)
     pleValue_ = alloc<float>(B * E);
     pleQuery_ = alloc<float>(B * hcE);
     pleGated_ = alloc<float>(B * hcE);
-    pleConv_ = alloc<float>(B * hcE);
   }
   logitRows_ = std::min(B, kLogitRows);
   logits_ = alloc<float>(logitRows_ * hp_.nVocab);
@@ -919,22 +920,42 @@ void Qwen4Engine::ple(const Qwen4Layer &L, int64_t T) {
     product(pleEmb_, emb16, nullptr, L.pleValue, pleValue_, T);
   }
   HIPEP_PROFILE("ple.rest");
-  HIPEP_HIP(kernels::rmsNormRows(stream_, pleKey_, E,
-                                 static_cast<const float *>(L.pleNormKey.data),
-                                 hc, pleKey_, E, T * hc, E, hp_.rmsEps));
-  HIPEP_HIP(kernels::rmsNormRows(
-      stream_, res_, E, static_cast<const float *>(L.pleNormQuery.data), hc,
-      pleQuery_, E, T * hc, E, hp_.rmsEps));
-  HIPEP_HIP(kernels::pleGate(stream_, pleKey_, pleQuery_, pleValue_, pleGated_,
-                             T, hc, E));
-  HIPEP_HIP(kernels::rmsNormRows(stream_, pleGated_, E,
-                                 static_cast<const float *>(L.pleNormConv.data),
-                                 hc, xn_, E, T * hc, E, hp_.rmsEps));
-  HIPEP_HIP(kernels::causalConvSilu(
-      stream_, xn_, hcE, pleState_,
-      static_cast<const float *>(L.pleConv1d.data), pleConv_, T, hcE,
-      hp_.pleConv, hp_.pleNgram, spec_ ? specPleIn_ : nullptr));
-  HIPEP_HIP(kernels::add3(stream_, res_, pleGated_, pleConv_, T * hcE));
+  // kPleRows at a time, so that what one stage writes is near for the next:
+  // only the keys, the values and the streams pass through memory, once. A
+  // step's normed keys and its convolution's input share the head of xn_,
+  // its normed queries and the convolution's output that of pleQuery_. A
+  // speculative pass, whose convolution leaves its inputs and not its state,
+  // is one step.
+  const float *conv1d = static_cast<const float *>(L.pleConv1d.data);
+  const int64_t window = (hp_.pleConv - 1) * hp_.pleNgram;
+  const int64_t step = spec_ ? T : kPleRows;
+  for (int64_t t0 = 0; t0 < T; t0 += step) {
+    const int64_t n = std::min(step, T - t0);
+    float *res = res_ + t0 * hcE;
+    HIPEP_HIP(
+        kernels::rmsNormRows(stream_, pleKey_ + t0 * hcE, E,
+                             static_cast<const float *>(L.pleNormKey.data), hc,
+                             xn_, E, n * hc, E, hp_.rmsEps));
+    HIPEP_HIP(kernels::rmsNormRows(
+        stream_, res, E, static_cast<const float *>(L.pleNormQuery.data), hc,
+        pleQuery_, E, n * hc, E, hp_.rmsEps));
+    HIPEP_HIP(kernels::pleGate(stream_, xn_, pleQuery_, pleValue_ + t0 * E,
+                               pleGated_, n, hc, E));
+    HIPEP_HIP(kernels::rmsNormRows(
+        stream_, pleGated_, E, static_cast<const float *>(L.pleNormConv.data),
+        hc, xn_, E, n * hc, E, hp_.rmsEps));
+    // The same outputs and state either way; a thread a value where the
+    // rows cover the state, a thread a channel for fewer.
+    if (n >= window && !spec_)
+      HIPEP_HIP(kernels::causalConvSiluTokens(
+          stream_, xn_, /*xF16=*/false, hcE, pleState_, conv1d, pleQuery_,
+          /*outF16=*/false, n, hcE, hp_.pleConv, hp_.pleNgram));
+    else
+      HIPEP_HIP(kernels::causalConvSilu(
+          stream_, xn_, hcE, pleState_, conv1d, pleQuery_, n, hcE, hp_.pleConv,
+          hp_.pleNgram, spec_ ? specPleIn_ : nullptr));
+    HIPEP_HIP(kernels::add3(stream_, res, pleGated_, pleQuery_, n * hcE));
+  }
 }
 
 const void *
