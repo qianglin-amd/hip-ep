@@ -413,6 +413,31 @@ registers, runs 60. (Four on a pair need no more than 32 KB and 192
 registers, which is where the panel products of `WmmaProduct.h` are.) The
 rule takes a quarter less time, and a prefill of 32K tokens 2 % less.
 
+The convolution before the rule and the gated norm after it are rows of
+binary16 as well, and for this model's shapes each has a kernel whose
+threads take them sixteen bytes at a time (`Kernels.hip`):
+
+- `causalConvSiluHalfRowsKernel`, for four taps: a thread is eight channels
+  of eight consecutive tokens. A token's input and its output are 16 KB
+  each and the weights under them 128 KB, so a token at a time the weights
+  are most of what the kernel reads; here a thread loads its channels'
+  weights once, and a row of the input once for the four tokens whose
+  windows hold it.
+- `gatedRmsNormHalfKernel`, for rows of 128 values: a thread is eight
+  values and a 16-lane row of a wave is one row, whose sum of squares the
+  lanes make among themselves. The kernel it stands in for gives a value a
+  thread and a row a workgroup, and its four waves meet in shared memory
+  across two barriers.
+
+Both make the sums of the kernels they stand in for in those kernels'
+order, so a micro-batch's outputs are the same bit for bit. Two habits of
+the compiler decide the last bit and are ruled out where they would differ:
+a product that is added to is fused with the add unless contraction is
+turned off around it, and a product that is only converted to binary16 is
+rounded once, to binary16, rather than to F32 and then to binary16. The
+convolution takes a quarter less time and the norm less than half, and a
+prefill of 32K tokens another 2 % less.
+
 ### Sparse attention kernels
 
 The scores are one WMMA product: a wave keeps eight tokens' indexer queries

@@ -72,6 +72,20 @@ __device__ inline float softplusf(float x) {
   return x > 20.0f ? x : log1pf(__expf(x));
 }
 
+// The value of the lane `M` away (lane ^ M) within a 16-lane row, moved on
+// the VALU; __shfl_xor goes by shared memory's path.
+template <int M> __device__ __forceinline__ float rowXor(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) &&                                         \
+    (defined(__GFX11__) || defined(__GFX12__))
+  static_assert(M > 0 && M < 16, "within a 16-lane row");
+  return __builtin_bit_cast(
+      float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v),
+                                         0x160 | M, 0xF, 0xF, false));
+#else
+  return __shfl_xor(v, M);
+#endif
+}
+
 unsigned blocksFor(int64_t n, int block = kBlock) {
   return static_cast<unsigned>((n + block - 1) / block);
 }
@@ -1002,6 +1016,65 @@ __global__ void causalConvSiluHalfKernel(const __half *x, int64_t xStride,
   __builtin_memcpy(out + i, y, sizeof(y));
 }
 
+// Tokens a thread of the kernel below convolves.
+constexpr int kConvTokens = 8;
+
+// causalConvSiluHalfKernel's outputs for a kernel of four taps, a thread
+// eight channels of kConvTokens consecutive tokens. Their weights are loaded
+// once - a channel's are 16 bytes, and a token at a time they are the most
+// of what the kernel reads - and a row of the input once for the four tokens
+// that read it. Each output is that kernel's sum in its order.
+__global__ void causalConvSiluHalfRowsKernel(const __half *x, int64_t xStride,
+                                             const float *state,
+                                             const float *w, __half *out,
+                                             int64_t T, int64_t C) {
+  constexpr int K = 4, S = K - 1;
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t octets = C / 8;
+  const int64_t t0 = i / octets * kConvTokens;
+  const int64_t c = i % octets * 8;
+  if (t0 >= T)
+    return;
+  float wl[8 * K];
+  __builtin_memcpy(wl, w + c * K, sizeof(wl));
+  // Row v of [state | x], its eight channels.
+  auto load = [&](int64_t v, float *row) {
+    if (v < S) {
+      __builtin_memcpy(row, state + v * C + c, 8 * sizeof(float));
+    } else {
+      __half h[8];
+      __builtin_memcpy(h, x + (v - S) * xStride + c, sizeof(h));
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        row[e] = __half2float(h[e]);
+    }
+  };
+  // Row t0 + r + j is kept at xv[(r + j) % K].
+  float xv[K][8];
+#pragma unroll
+  for (int j = 0; j < S; ++j)
+    load(t0 + j, xv[j]);
+#pragma unroll
+  for (int r = 0; r < kConvTokens; ++r) {
+    const int64_t t = t0 + r;
+    if (t >= T)
+      break;
+    load(t + S, xv[(r + S) % K]);
+    float acc[8] = {};
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        acc[e] += wl[e * K + j] * xv[(r + j) % K][e];
+    }
+    __half y[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      y[e] = __float2half(siluf(acc[e]));
+    __builtin_memcpy(out + t * C + c, y, sizeof(y));
+  }
+}
+
 __global__ void convStateFromInputsKernel(const void *x, bool xF16,
                                           int64_t xStride, float *state,
                                           int64_t T, int64_t C, int64_t S) {
@@ -1092,6 +1165,86 @@ __global__ void gatedRmsNormKernel(const void *x, bool xF16, const void *z,
     else
       static_cast<float *>(out)[row * D + d] = y;
   }
+}
+
+// `v` as the F32 it is, in a register. A product that is only converted to
+// F16 is otherwise compiled to one instruction that rounds it once, to F16
+// (v_fma_mixlo_f16), where the product and the conversion round it twice.
+__device__ __forceinline__ float inRegister(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  float r;
+  asm("v_mov_b32 %0, %1" : "=v"(r) : "v"(v));
+  return r;
+#else
+  return v;
+#endif
+}
+
+// Values a row of the kernel below holds.
+constexpr int kNormHalfRow = 128;
+
+// gatedRmsNormKernel's outputs for F16 rows of kNormHalfRow values into F16
+// rows: a thread eight values of a row, a wave's 16-lane row one row. The
+// rows pass through memory sixteen bytes at a time and nothing waits on a
+// barrier. That kernel gives a value a lane of a block of four waves and
+// adds the squares a wave at a time, lanes 16, 8, 4, 2 and 1 apart, then the
+// waves' sums in turn; the same sums are made here in the same order - a
+// lane there is a thread (lanes 16 and 8 apart) and one of its values here -
+// and an output is rounded to F32 before it is made F16, so the outputs are
+// the same bit for bit.
+__global__ void gatedRmsNormHalfKernel(const __half *x, const __half *z,
+                                       int64_t zTokenStride, const float *w,
+                                       __half *out, int64_t rows, int64_t H,
+                                       int64_t D, float eps) {
+  const int tid = threadIdx.x, j = tid % 16;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * (blockDim.x / 16) + tid / 16;
+  if (row >= rows)
+    return;
+  const int d = j * 8;
+  __half xh[8], zh[8];
+  __builtin_memcpy(xh, x + row * kNormHalfRow + d, sizeof(xh));
+  __builtin_memcpy(
+      zh, z + row / H * zTokenStride + row % H * kNormHalfRow + d, sizeof(zh));
+  float wv[8];
+  __builtin_memcpy(wv, w + d, sizeof(wv));
+  float xv[8], sq[8];
+  {
+    // A square is rounded before it is added, as a lane's one there is.
+#pragma clang fp contract(off)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      xv[e] = __half2float(xh[e]);
+      sq[e] = xv[e] * xv[e];
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < 8; ++e)
+    sq[e] += rowXor<2>(sq[e]);
+#pragma unroll
+  for (int e = 0; e < 8; ++e)
+    sq[e] += rowXor<1>(sq[e]);
+  const float four[4] = {sq[0] + sq[4], sq[1] + sq[5], sq[2] + sq[6],
+                         sq[3] + sq[7]};
+  const float wave = (four[0] + four[2]) + (four[1] + four[3]);
+  // The four waves' sums, in the waves' order.
+  const int q = j / 4;
+  float sums[4];
+  sums[q] = wave;
+  sums[q ^ 1] = rowXor<4>(wave);
+  sums[q ^ 2] = rowXor<8>(wave);
+  sums[q ^ 3] = rowXor<12>(wave);
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    sum += sums[i];
+  const float scale = rsqrtf(sum / static_cast<float>(D) + eps);
+  __half y[8];
+#pragma unroll
+  for (int e = 0; e < 8; ++e)
+    y[e] = __float2half(
+        inRegister(xv[e] * scale * wv[e] * sigmoidf(__half2float(zh[e]))));
+  __builtin_memcpy(out + row * kNormHalfRow + d, y, sizeof(y));
 }
 
 __global__ void headNormRopeKernel(const float *src, int64_t srcTokenStride,
@@ -1467,9 +1620,15 @@ hipError_t gatedRmsNorm(hipStream_t s, const void *x, bool xF16, const void *z,
                         void *out, bool outF16, int64_t T, int64_t H, int64_t D,
                         float eps) {
   (void)hipGetLastError();
-  hipLaunchKernelGGL(gatedRmsNormKernel, dim3(static_cast<unsigned>(T * H)),
-                     dim3(128), 0, s, x, xF16, z, zF16, zTokenStride, w, out,
-                     outF16, H, D, eps);
+  if (xF16 && zF16 && outF16 && D == kNormHalfRow)
+    hipLaunchKernelGGL(gatedRmsNormHalfKernel, dim3(blocksFor(T * H * 16)),
+                       dim3(kBlock), 0, s, static_cast<const __half *>(x),
+                       static_cast<const __half *>(z), zTokenStride, w,
+                       static_cast<__half *>(out), T * H, H, D, eps);
+  else
+    hipLaunchKernelGGL(gatedRmsNormKernel, dim3(static_cast<unsigned>(T * H)),
+                       dim3(128), 0, s, x, xF16, z, zF16, zTokenStride, w, out,
+                       outF16, H, D, eps);
   return launched();
 }
 
@@ -1481,7 +1640,14 @@ hipError_t causalConvSiluTokens(hipStream_t s, const void *x, bool xF16,
   if (T < S || (xF16 && (!outF16 || C % 8 != 0)))
     return hipErrorInvalidValue;
   (void)hipGetLastError();
-  if (xF16)
+  if (xF16 && K == 4 && dilation == 1 && C / 8 % 32 == 0)
+    // Whole waves of one group of tokens.
+    hipLaunchKernelGGL(
+        causalConvSiluHalfRowsKernel,
+        dim3(blocksFor((T + kConvTokens - 1) / kConvTokens * (C / 8))),
+        dim3(kBlock), 0, s, static_cast<const __half *>(x), xStride, state, w,
+        static_cast<__half *>(out), T, C);
+  else if (xF16)
     hipLaunchKernelGGL(causalConvSiluHalfKernel, dim3(blocksFor(T * C / 8)),
                        dim3(kBlock), 0, s, static_cast<const __half *>(x),
                        xStride, state, w, static_cast<__half *>(out), T, C, K,
