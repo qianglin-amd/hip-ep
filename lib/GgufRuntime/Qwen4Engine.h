@@ -259,6 +259,25 @@ private:
   // halfWeights_. Otherwise Ops::matmul, `q8` as there.
   void product(const float *act, const void *act16, const void *q8,
                const Tensor &w, float *out, int64_t T);
+  // One of several products of the same rows: out [T, N] = act * w^T, F32
+  // or, `outHalf`, binary16. With `up`, a SwiGLU whose gate is w: out is
+  // its hidden rows, binary16 (Dense.h's swiglu).
+  struct Projection {
+    const Tensor *w;
+    void *out;
+    bool outHalf = false;
+    const Tensor *up = nullptr;
+  };
+  // Whether one launch (dense::products) takes all of these products of
+  // act16; `parts`, when not null, receives them as that launch reads them.
+  bool fuses(const void *act16, const Projection *ps, int count,
+             dense::Product *parts = nullptr) const;
+  // The products: one launch where fuses() holds, so that the rows pass
+  // through memory once. Otherwise each is product()'s; a binary16 output
+  // and a SwiGLU (asked for only where Dense.h reads the weight) are
+  // Dense.h's.
+  void products(const float *act, const void *act16, const void *q8,
+                const Projection *ps, int count, int64_t T);
   // The block's output, act * w^T, into blk_, or, where Dense.h's product
   // takes act16, into blk16_.
   void blockProduct(const float *act, const void *act16, const Tensor &w,
@@ -474,7 +493,10 @@ private:
   float *idxNew_ = nullptr, *idxQ_ = nullptr, *qsaScores_ = nullptr;
   void *idxQRot_ = nullptr; // the indexer's queries, binary16
   uint32_t *qsaSel_ = nullptr;
-  void indexer(const Qwen4Layer &L, int64_t slot, int64_t T, bool select);
+  // `projected`: idxNew_ and, with `select`, idxQ_ already hold the rows'
+  // projections.
+  void indexer(const Qwen4Layer &L, int64_t slot, int64_t T, bool select,
+               bool projected = false);
   float *routerLogits_ = nullptr, *routeWeights_ = nullptr,
         *expertHidden_ = nullptr, *moeOut_ = nullptr, *shGate_ = nullptr,
         *shUp_ = nullptr, *shDown_ = nullptr;

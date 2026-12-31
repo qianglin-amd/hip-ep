@@ -33,6 +33,29 @@ hipError_t product(hipStream_t s, const void *act, const void *w,
                    uint32_t wType, void *out, bool outHalf, int64_t T,
                    int64_t N, int64_t K);
 
+// Several products of the same rows, each weight's as product()'s, in one
+// launch. The rows of many tokens pass through memory once for all of the
+// weights; in a launch of its own a weight of few rows waits for them again,
+// several times as long as its arithmetic takes. fuses() tells the weights
+// it takes: those product() reads as they lie (Q8_0, kQ8_0Rows, a
+// halfCopy()), and that together stay near - every 128 rows read them all,
+// and weights that stream from memory are faster a launch each.
+//
+// With `up` the weight is a SwiGLU's gate, Q8_0 in either layout, `up` its
+// other weight and N their rows: out is swiglu()'s hidden, binary16.
+struct Product {
+  const void *w;
+  uint32_t wType;
+  void *out;
+  bool outHalf;
+  int64_t N;
+  const void *up = nullptr;
+};
+constexpr int kMaxProducts = 5;
+bool fuses(const Product *parts, int count, int64_t K);
+hipError_t products(hipStream_t s, const void *act, const Product *parts,
+                    int count, int64_t T, int64_t K);
+
 // product() makes binary16 of an unquantized weight (F32, BF16) a value at a
 // time, each time it reads one: several times the work of the product
 // itself. halves() tells those types, and halfCopy() writes the `count`

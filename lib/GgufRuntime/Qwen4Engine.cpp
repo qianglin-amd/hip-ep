@@ -906,6 +906,52 @@ void Qwen4Engine::product(const float *act, const void *act16, const void *q8,
   ops_->matmul(act == cur_ ? curFloat(T) : act, q8, w, out, T);
 }
 
+bool Qwen4Engine::fuses(const void *act16, const Projection *ps, int count,
+                        dense::Product *parts) const {
+  if (!act16 || count < 2 || count > dense::kMaxProducts)
+    return false;
+  dense::Product own[dense::kMaxProducts];
+  if (!parts)
+    parts = own;
+  const int64_t K = ps[0].w->ne[0];
+  for (int i = 0; i < count; ++i) {
+    const Tensor &w = *ps[i].w;
+    const Tensor *up = ps[i].up;
+    if (w.ne[0] != K ||
+        (up && (up->type != w.type || up->ne[0] != K || up->ne[1] != w.ne[1])))
+      return false;
+    const auto half = halfWeights_.find(w.data);
+    const bool copied = half != halfWeights_.end();
+    parts[i] = {copied ? half->second : w.data,
+                copied ? static_cast<uint32_t>(kF16) : w.type,
+                ps[i].out,
+                ps[i].outHalf,
+                w.ne[1],
+                up ? up->data : nullptr};
+  }
+  return dense::fuses(parts, count, K);
+}
+
+void Qwen4Engine::products(const float *act, const void *act16, const void *q8,
+                           const Projection *ps, int count, int64_t T) {
+  dense::Product parts[dense::kMaxProducts];
+  if (fuses(act16, ps, count, parts)) {
+    HIPEP_HIP(dense::products(stream_, act16, parts, count, T, ps[0].w->ne[0]));
+    return;
+  }
+  for (int i = 0; i < count; ++i) {
+    const Tensor &w = *ps[i].w;
+    if (ps[i].up)
+      HIPEP_HIP(dense::swiglu(stream_, act16, w.data, ps[i].up->data, w.type,
+                              ps[i].out, T, w.ne[1], w.ne[0]));
+    else if (ps[i].outHalf)
+      HIPEP_HIP(dense::product(stream_, act16, w.data, w.type, ps[i].out,
+                               /*outHalf=*/true, T, w.ne[1], w.ne[0]));
+    else
+      product(act, act16, q8, w, static_cast<float *>(ps[i].out), T);
+  }
+}
+
 void Qwen4Engine::ple(const Qwen4Layer &L, int64_t T) {
   const int64_t E = hp_.nEmbd, hc = hp_.hc, hcE = hc * E;
   {
@@ -1030,13 +1076,10 @@ void Qwen4Engine::gatedDeltaRule(const Qwen4Layer &L, int64_t slot, int64_t T) {
   {
     HIPEP_PROFILE("gdn.proj");
     const void *q8 = quantizeCur(T, {&L.qkvGate, &L.betaAlpha});
-    if (halfProj)
-      HIPEP_HIP(dense::product(stream_, cur16_, L.qkvGate.data, L.qkvGate.type,
-                               qkvz16_, /*outHalf=*/true, T, width,
-                               L.qkvGate.ne[0]));
-    else
-      product(cur_, curHalf(), q8, L.qkvGate, qkvz_, T);
-    product(cur_, curHalf(), q8, L.betaAlpha, ba_, T);
+    const Projection ps[] = {
+        {&L.qkvGate, halfProj ? qkvz16_ : static_cast<void *>(qkvz_), halfProj},
+        {&L.betaAlpha, ba_}};
+    products(cur_, curHalf(), q8, ps, 2, T);
   }
   if (logsRules(T)) {
     // The convolution, the rule and the gated norm at once, the states read
@@ -1155,14 +1198,36 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
   const PagedRows valuePools = paged(parts.valuePools, /*pools=*/true);
   const void *keyWindow = firstPage(parts.keys);
   const void *valueWindow = firstPage(parts.values);
+  const int64_t kpool = hp_.indexerKpool;
+  // A micro-batch whose every token sees at most the budget's pools attends
+  // to every cell before it: the dense kernel computes exactly that. A
+  // one-token step's variant was chosen by forward() (stepSelects_).
+  const bool select =
+      !keysOnly && qsa_ &&
+      (oneToken ? stepSelects_ : (pos0 + T) / kpool > qsaBudget_);
+  bool indexerProjected = false;
   {
     HIPEP_PROFILE("attn.proj");
-    // wq's rows hold each head's query, then its gate.
     const void *q8 = quantizeCur(T, {&L.wq, &L.wk, &L.wv});
+    Projection ps[dense::kMaxProducts];
+    int count = 0;
+    // wq's rows hold each head's query, then its gate.
     if (!keysOnly)
-      product(cur_, curHalf(), q8, L.wq, qfull_, T);
-    product(cur_, curHalf(), q8, L.wk, kraw_, T);
-    product(cur_, curHalf(), q8, L.wv, vraw_, T);
+      ps[count++] = {&L.wq, qfull_};
+    ps[count++] = {&L.wk, kraw_};
+    ps[count++] = {&L.wv, vraw_};
+    // The indexer's projections are of the same rows: a launch that takes
+    // the layer's takes them too.
+    if (qsa_) {
+      const int own = count;
+      ps[count++] = {&L.idxK, idxNew_};
+      if (select)
+        ps[count++] = {&L.idxQ, idxQ_};
+      indexerProjected = fuses(curHalf(), ps, count);
+      if (!indexerProjected)
+        count = own;
+    }
+    products(cur_, curHalf(), q8, ps, count, T);
   }
   {
     HIPEP_PROFILE("attn.normrope");
@@ -1184,18 +1249,12 @@ void Qwen4Engine::attention(const Qwen4Layer &L, int64_t slot, int64_t T,
   }
   if (keysOnly) {
     if (qsa_)
-      indexer(L, slot, T, /*select=*/false);
+      indexer(L, slot, T, /*select=*/false, indexerProjected);
     return;
   }
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
-  const int64_t kpool = hp_.indexerKpool;
-  // A micro-batch whose every token sees at most the budget's pools attends
-  // to every cell before it: the dense kernel computes exactly that. A
-  // one-token step's variant was chosen by forward() (stepSelects_).
-  const bool select =
-      qsa_ && (oneToken ? stepSelects_ : (pos0 + T) / kpool > qsaBudget_);
   if (qsa_)
-    indexer(L, slot, T, select);
+    indexer(L, slot, T, select, indexerProjected);
   if (!oneToken && T <= kStepRows) {
     // A few tokens each attend as their steps do: both kernels' key tiles go
     // by the tokens they are given together, and with them the rounding of
@@ -1303,7 +1362,7 @@ void Qwen4Engine::lastRow(const Qwen4Layer &L, int64_t slot, int64_t T,
 }
 
 void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
-                          bool select) {
+                          bool select, bool projected) {
   const int64_t Di = hp_.indexerDim, Hi = hp_.indexerHeads;
   const int64_t kpool = hp_.indexerKpool;
   const PagedRows rawKeys = paged(cacheParts_[slot].rawKeys);
@@ -1313,7 +1372,8 @@ void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
     HIPEP_PROFILE("qsa.keys");
     // Raw keys into the cache at the tokens' rows, then the pools they
     // complete.
-    product(cur_, curHalf(), nullptr, L.idxK, idxNew_, T);
+    if (!projected)
+      product(cur_, curHalf(), nullptr, L.idxK, idxNew_, T);
     HIPEP_HIP(kernels::headNormRope(stream_, idxNew_, Di, Di, nullptr, nullptr,
                                     false, true, Di, T, 1, Di, 0, pos_,
                                     hp_.ropeBase, hp_.rmsEps, &rawKeys));
@@ -1326,7 +1386,8 @@ void Qwen4Engine::indexer(const Qwen4Layer &L, int64_t slot, int64_t T,
     return;
   {
     HIPEP_PROFILE("qsa.query");
-    product(cur_, curHalf(), nullptr, L.idxQ, idxQ_, T);
+    if (!projected)
+      product(cur_, curHalf(), nullptr, L.idxQ, idxQ_, T);
     HIPEP_HIP(kernels::headNormRope(stream_, idxQ_, Hi * Di, Di,
                                     static_cast<const float *>(L.idxQNorm.data),
                                     idxQRot_, true, false, Hi * Di, T, Hi, Di,
@@ -1442,13 +1503,24 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
     blkHalf_ = false;
     return;
   }
+  // The shared expert reads binary16 rows where Dense.h reads its weights;
+  // the grouped combine reads its output as binary16.
+  bool sharedDense = false, sharedHidden = false;
   {
     HIPEP_PROFILE("moe.router");
     if (cur16_ && T >= kGroupedMoeTokens && !curHalf_) {
       HIPEP_HIP(moe::toHalf(stream_, cur_, cur16_, T * E));
       curHalf_ = true;
     }
-    product(cur_, curHalf(), nullptr, L.gateInp, routerLogits_, T);
+    sharedDense = curHalf_ && L.gateShexp.type == L.upShexp.type &&
+                  dense::reads(L.gateShexp.type, E) && halfRows(L.downShexp, T);
+    // That expert's SwiGLU is of the rows the router reads: a launch that
+    // takes both leaves its hidden rows in sh16_.
+    const Projection ps[] = {
+        {&L.gateInp, routerLogits_},
+        {&L.gateShexp, sh16_, /*outHalf=*/true, &L.upShexp}};
+    sharedHidden = sharedDense && fuses(curHalf(), ps, 2);
+    products(cur_, curHalf(), nullptr, ps, sharedHidden ? 2 : 1, T);
   }
   {
     HIPEP_PROFILE("moe.route");
@@ -1518,16 +1590,14 @@ void Qwen4Engine::moe(const Qwen4Layer &L, int64_t T) {
     }
   }
 
-  // The grouped combine reads the shared expert's output as binary16.
-  const bool sharedDense = curHalf_ && L.gateShexp.type == L.upShexp.type &&
-                           dense::reads(L.gateShexp.type, E) &&
-                           halfRows(L.downShexp, T);
   const bool sharedHalf = sharedDense && grouped && shDown16_;
   {
     HIPEP_PROFILE("moe.shared");
     if (sharedDense) {
-      HIPEP_HIP(dense::swiglu(stream_, cur16_, L.gateShexp.data, L.upShexp.data,
-                              L.gateShexp.type, sh16_, T, Fs, E));
+      if (!sharedHidden)
+        HIPEP_HIP(dense::swiglu(stream_, cur16_, L.gateShexp.data,
+                                L.upShexp.data, L.gateShexp.type, sh16_, T, Fs,
+                                E));
       if (sharedHalf)
         HIPEP_HIP(dense::product(stream_, sh16_, L.downShexp.data,
                                  L.downShexp.type, shDown16_, /*outHalf=*/true,

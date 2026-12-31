@@ -195,14 +195,14 @@ __device__ __forceinline__ float sigmoid(float x) {
   return 1.0f / (1.0f + __expf(-x));
 }
 
-// A block: 128 rows against weight rows 128 tile.., a wave sixteen of them.
-template <typename Dec>
-__global__ void __launch_bounds__(kThreads)
-    productKernel(const _Float16 *act, const uint8_t *w, float *out,
-                  _Float16 *out16, int T, int K, int N, bool rowsFast) {
 #if HIPEP_GGUF_WMMA_LAYOUT
-  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
-  const Place at(T, rowsFast);
+// A block's product: its 128 rows against weight rows 128 at.tile.., a wave
+// sixteen of them.
+template <typename Dec>
+__device__ __forceinline__ void
+productBlock(_Float16 (*panel)[kRows][kStage], const Place &at,
+             const _Float16 *act, const uint8_t *w, float *out,
+             _Float16 *out16, int K, int N) {
   const int first = at.tile * kRows + at.wave * 16;
   const int n = first + at.col;
   Float8 acc[8];
@@ -224,21 +224,16 @@ __global__ void __launch_bounds__(kThreads)
         out[to] = acc[f][i];
     }
   }
-#else
-  __builtin_trap(); // launched only where reads() holds
-#endif
 }
 
-// Block (tile, rows): 128 rows against 64 channels, a wave's lanes eight of
-// gate and the same eight of up; the block writes their SwiGLU.
+// A block's SwiGLU: its 128 rows against channels 64 at.tile.., a wave's
+// lanes eight of gate and the same eight of up.
 template <typename Dec>
-__global__ void __launch_bounds__(kThreads)
-    swigluKernel(const _Float16 *act, const uint8_t *gate, const uint8_t *up,
-                 _Float16 *hidden, int T, int K, int F) {
-#if HIPEP_GGUF_WMMA_LAYOUT
-  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
-  const Place at(T);
-  const int first = blockIdx.x * 64 + at.wave * 8;
+__device__ __forceinline__ void
+swigluBlock(_Float16 (*panel)[kRows][kStage], const Place &at,
+            const _Float16 *act, const uint8_t *gate, const uint8_t *up,
+            _Float16 *hidden, int K, int F) {
+  const int first = at.tile * 64 + at.wave * 8;
   const int n = first + at.col % 8;
   Float8 acc[8];
   panelProduct<Dec>(panel, Rows{act, K, at.row0}, at.live,
@@ -256,8 +251,77 @@ __global__ void __launch_bounds__(kThreads)
             saturate(g * sigmoid(g) * u);
     }
   }
+}
+#endif
+
+template <typename Dec>
+__global__ void __launch_bounds__(kThreads)
+    productKernel(const _Float16 *act, const uint8_t *w, float *out,
+                  _Float16 *out16, int T, int K, int N, bool rowsFast) {
+#if HIPEP_GGUF_WMMA_LAYOUT
+  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
+  productBlock<Dec>(panel, Place(T, rowsFast), act, w, out, out16, K, N);
 #else
   __builtin_trap(); // launched only where reads() holds
+#endif
+}
+
+// Block (tile, rows): 128 rows against 64 channels; the block writes their
+// SwiGLU.
+template <typename Dec>
+__global__ void __launch_bounds__(kThreads)
+    swigluKernel(const _Float16 *act, const uint8_t *gate, const uint8_t *up,
+                 _Float16 *hidden, int T, int K, int F) {
+#if HIPEP_GGUF_WMMA_LAYOUT
+  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
+  swigluBlock<Dec>(panel, Place(T), act, gate, up, hidden, K, F);
+#else
+  __builtin_trap(); // launched only where reads() holds
+#endif
+}
+
+// The weights of products(): the tiles of the first, then those of the
+// next, each weight in the format its blocks decode. A SwiGLU's are `w`,
+// its gate, and `up`.
+struct Parts {
+  const uint8_t *w[kMaxProducts];
+  const uint8_t *up[kMaxProducts];
+  void *out[kMaxProducts];
+  int N[kMaxProducts];
+  int end[kMaxProducts]; // the tiles through this weight
+  uint8_t format[kMaxProducts];
+  bool half[kMaxProducts];
+};
+enum : uint8_t { kHalfFormat, kQ80Format, kQ80RowsFormat };
+
+// Block (tile, rows), or, `rowsFast`, (rows, tile): the block of
+// productKernel, or of swigluKernel, for the weight that tile is of.
+__global__ void __launch_bounds__(kThreads)
+    productsKernel(const _Float16 *act, Parts p, int T, int K, bool rowsFast) {
+#if HIPEP_GGUF_WMMA_LAYOUT
+  __shared__ __align__(32) _Float16 panel[2][kRows][kStage];
+  const int tile = rowsFast ? blockIdx.y : blockIdx.x;
+  int i = 0;
+  while (tile >= p.end[i])
+    ++i;
+  const Place at(T, rowsFast ? blockIdx.x : blockIdx.y,
+                 tile - (i > 0 ? p.end[i - 1] : 0));
+  const uint8_t *w = p.w[i], *up = p.up[i];
+  const int N = p.N[i];
+  float *out = p.half[i] ? nullptr : static_cast<float *>(p.out[i]);
+  _Float16 *out16 = p.half[i] ? static_cast<_Float16 *>(p.out[i]) : nullptr;
+  if (up && p.format[i] == kQ80RowsFormat)
+    swigluBlock<Q80Rows>(panel, at, act, w, up, out16, K, N);
+  else if (up)
+    swigluBlock<Q80>(panel, at, act, w, up, out16, K, N);
+  else if (p.format[i] == kQ80RowsFormat)
+    productBlock<Q80Rows>(panel, at, act, w, out, out16, K, N);
+  else if (p.format[i] == kQ80Format)
+    productBlock<Q80>(panel, at, act, w, out, out16, K, N);
+  else
+    productBlock<Half>(panel, at, act, w, out, out16, K, N);
+#else
+  __builtin_trap(); // launched only where fuses() holds
 #endif
 }
 
@@ -691,6 +755,57 @@ hipError_t product(hipStream_t s, const void *act, const void *w,
     launchProduct<F32>(s, act, w, out, outHalf, T, N, K);
   else
     launchProduct<Bf16>(s, act, w, out, outHalf, T, N, K);
+  return hipGetLastError();
+}
+
+bool fuses(const Product *parts, int count, int64_t K) {
+  if (count < 1 || count > kMaxProducts)
+    return false;
+  int64_t bytes = 0;
+  for (int i = 0; i < count; ++i) {
+    const uint32_t type = parts[i].wType;
+    if (type != kF16 && type != kQ8_0 && type != kQ8_0Rows)
+      return false;
+    if (!reads(type == kF16 ? kBF16 : type, K) || parts[i].N <= 0)
+      return false;
+    // A SwiGLU's weights are Q8_0 in either layout, its output binary16.
+    if (parts[i].up && (type == kF16 || !parts[i].outHalf))
+      return false;
+    bytes += parts[i].N * (K / 256) * (parts[i].up ? 2 : 1) *
+             (type == kF16 ? Half::kBlockBytes : Q80::kBlockBytes);
+  }
+  // Every 128 rows read all of the weights.
+  return bytes <= kNearBytes;
+}
+
+hipError_t products(hipStream_t s, const void *act, const Product *parts,
+                    int count, int64_t T, int64_t K) {
+  if (!fuses(parts, count, K))
+    return hipErrorInvalidValue;
+  Parts p{};
+  int64_t weightTiles = 0, outBytes = 0;
+  for (int i = 0; i < count; ++i) {
+    const Product &part = parts[i];
+    weightTiles += tiles(part.N, part.up ? 64 : kRows);
+    outBytes += (part.outHalf ? 2 : 4) * part.N;
+    p.w[i] = static_cast<const uint8_t *>(part.w);
+    p.up[i] = static_cast<const uint8_t *>(part.up);
+    p.out[i] = part.out;
+    p.N[i] = static_cast<int>(part.N);
+    p.end[i] = static_cast<int>(weightTiles);
+    p.format[i] = part.wType == kF16    ? kHalfFormat
+                  : part.wType == kQ8_0 ? kQ80Format
+                                        : kQ80RowsFormat;
+    p.half[i] = part.outHalf;
+  }
+  (void)hipGetLastError();
+  // As launchProduct: the rows along x while they and their results stay
+  // near, else the weights.
+  const bool rowsFast = T * (2 * K + outBytes) <= kNearBytes;
+  const unsigned nt = static_cast<unsigned>(weightTiles), rt = tiles(T, kRows);
+  hipLaunchKernelGGL(productsKernel, rowsFast ? dim3(rt, nt) : dim3(nt, rt),
+                     dim3(kThreads), 0, s, static_cast<const _Float16 *>(act),
+                     p, static_cast<int>(T), static_cast<int>(K), rowsFast);
   return hipGetLastError();
 }
 

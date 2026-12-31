@@ -384,6 +384,20 @@ stage that follows a large write pays for evicting it. So:
   less. Where a block's rows are its own (PLE's gate, the pooled values)
   the order makes no difference. A dense product orders its blocks by the
   same rule (`launchProduct`).
+- Rows that several weights read are fetched for all of them by one launch
+  (`dense::products`): the delta rule's fused projection with the weight of
+  its decay and write strength; an attention layer's query, key and value
+  projections with the indexer's two; the router with the shared expert's
+  SwiGLU. A weight of few rows has little to compute and the rows to wait
+  for - no product of 32K rows takes less than 2.3 ms, and the router's
+  took 2.5, of which 0.8 is arithmetic - so beside the blocks of a larger
+  weight, which fetch the rows anyway, it costs its arithmetic only. A
+  block is the one it is in a launch of its own, so the results are the
+  same bit for bit. Every 128 rows of such a launch read all of its
+  weights, which must stay near together (`dense::fuses`): PLE's two
+  projections, 42 MB of binary16, took half as long again in one launch and
+  keep a launch each. A prefill of 32K or of 2048 tokens takes 2 % less,
+  one of 8K or of 512 tokens 4 %.
 - The head computes logits 512 rows at a time, and the dense attention's
   mask holds only the rows that kernel can be asked for, so neither grows
   with the micro-batch.
