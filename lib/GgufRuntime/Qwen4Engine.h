@@ -165,6 +165,35 @@ public:
   using SavedSequence = std::shared_ptr<const Saved>;
   SavedSequence save();
   void restore(const SavedSequence &saved);
+  static int64_t savedPosition(const Saved &saved); // the tokens it holds
+
+  // A saved sequence's bytes on the host. With `pages` they are all of the
+  // sequence. Without, they are the states of its last position alone: read
+  // back into a sequence that still holds the positions before it, they take
+  // that sequence back to it. stateBytes() are the bytes exportState()
+  // writes of the sequence as it stands.
+  int64_t stateBytes(bool pages);
+  void exportState(void *to, bool pages);
+  void importState(const void *from, int64_t bytes);
+
+  // A host that picks the tokens itself (Qwen4Serve.cpp).
+  //
+  // push() appends n tokens and runs them, and keeps what the output head
+  // reads of tokens from..n-1 as rows `row`.. of the host's: rowPick() is a
+  // row's largest logit's token, or -1 where that takes the logits, and
+  // rowLogits() are the logits of rows 0..rows-1, made when first asked for,
+  // until the next push(). With drafts (EngineOptions::draft), a push of at
+  // most that many tokens and one is pending: keep() makes its first `rows`
+  // tokens the sequence's and drops the others; whatever comes next keeps
+  // them all. draft() then gives the drafts after `token`, the host's own
+  // pick, which the sequence does not hold yet: at most `most`.
+  void push(const int32_t *tokens, int64_t n, int64_t from, int64_t row);
+  int64_t pending() const { return specPending_; }
+  void keep(int64_t rows);
+  int32_t rowPick(int64_t row) const { return hostPicks_[row]; }
+  const float *rowLogits(int64_t rows);
+  const std::vector<int32_t> &draft(int32_t token, int64_t most);
+  int64_t draftsMost() const { return draft_; }
 
   int64_t position() const { return position_; }
   int64_t context() const { return capacity_; }
@@ -500,6 +529,8 @@ private:
     int64_t bytes;
   };
   std::vector<StatePart> stateParts(bool most) const;
+  void settleAll(); // before the sequence is copied
+  void dropHeld();  // what was held for a sequence that has been replaced
   std::unique_ptr<DevicePool> states_; // the saved ones; made at the first
   std::vector<int64_t> slot_;
   float *pleState_ = nullptr;
@@ -650,6 +681,21 @@ private:
   int32_t draftToken_ = -1;
   int64_t draftPos_ = -1;
   DraftStats draftStats_;
+
+  // push(): the head's inputs [hostRowsMost_, E] (device), the picks, and the
+  // logits on the host (pinned; of rows 0..hostLogitsRows_ - 1 so far).
+  // While hostFrom_ >= 0 a pass copies the inputs of its rows from there on
+  // to rows hostAt_.., and leaves their logits to be asked for.
+  float *hostRows_ = nullptr, *hostLogits_ = nullptr;
+  int64_t hostRowsMost_ = 0, hostLogitsMost_ = 0, hostLogitsRows_ = 0;
+  int64_t hostFrom_ = -1, hostAt_ = 0;
+  std::vector<int32_t> hostPicks_;
+  void reserveHostRows(int64_t rows);
+  // The tokens the last pass kept whose rows the MTP block has yet to cache
+  // (all but the first where passEntered_), and those rows entered.
+  std::vector<int32_t> kept_;
+  bool passEntered_ = false;
+  void settlePass();
 
   // A DFlash2 drafter (null: the drafts are the MTP block's).
   const Dflash2Model *drafter_ = nullptr;

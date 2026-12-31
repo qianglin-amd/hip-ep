@@ -24,7 +24,7 @@ python build.py --cmake_extra_defines HIPDNN_EP_BUILD_GGML=ON \
 
 | Option | Default | |
 |---|---|---|
-| `HIPDNN_EP_BUILD_GGUF_RUNTIME` | OFF | `lib/GgufRuntime` (`hipep_gguf`) and `tools/hipep-gguf`; needs `HIPDNN_EP_BUILD_GGML` (its kernels) and the real runtime |
+| `HIPDNN_EP_BUILD_GGUF_RUNTIME` | OFF | `lib/GgufRuntime` (`hipep_gguf`, and the library a host loads) and `tools/hipep-gguf`; needs `HIPDNN_EP_BUILD_GGML` (its kernels) and the real runtime |
 
 The library and the tool are compiled by hipcc for the first of
 `HIP_ARCHITECTURES` and link `custom_kernels_<arch>`; the tool needs that
@@ -82,6 +82,10 @@ each is then run alone from an empty context: its tokens, the logits its first
 one is picked from and, without drafts, those after its last must be the same
 bit for bit, or the command fails.
 
+The same runtime is a library too, `hipep_gguf.dll` / `libhipep_gguf.so`,
+which `llama-server` runs a model by: see
+[Behind llama.cpp](#behind-llamacpp).
+
 A split model is opened by its first shard; the others are found by name.
 `kld` reads the log-probabilities `llama-perplexity --kl-divergence-base`
 wrote (the tokens are in the file, so no tokenizer is involved) and compares
@@ -118,7 +122,9 @@ a few percent more in total, and is the one to decide by.
 | `GgufFile` | GGUF metadata and tensor table over every shard, memory-mapped |
 | `Qwen4Model` | hyperparameters; each shard's data section uploaded as one allocation, tensors views of it |
 | `Qwen4Engine` | one sequence: its caches and the forward pass over micro-batches |
-| `Qwen4Sequence.cpp` | sequences put aside and taken up again (`save()`, `restore()`) |
+| `Qwen4Sequence.cpp` | sequences put aside and taken up again (`save()`, `restore()`), and their bytes on the host (`exportState()`, `importState()`) |
+| `Qwen4Serve.cpp` | passes for a host that picks the tokens itself (`push()`, `keep()`, `draft()`) |
+| `include/hipep_gguf.h`, `Api.cpp` | the runtime as a library: a table of C functions over a context of several sequences |
 | `KvPages`, `KvPageRows.h` | the caches' pages: a sequence's pages, shared or its own, and the table of their addresses, and the device code that finds a row through it |
 | `DevicePool` | equal blocks of device memory with any number of owners each: the pages, and the saved sequences' states |
 | `Ops` | products by a weight: up to 8 rows by `Step` where it reads the weight; packed blocks by the K-quant kernels (MMVQ for up to 8 rows, MMQ for more), dense F32/F16/BF16 by the runtime's own GEMV or tiled kernel |
@@ -928,10 +934,96 @@ The MTP block's own rows are not held to this: they only propose.
 `bench --draft N --check` is the test of the whole: it fails to match as
 soon as one token of a pass is not its step's.
 
+## Behind llama.cpp
+
+llama.cpp has what this runtime has not: a tokenizer, chat templates,
+sampling, an HTTP server. Its ROCm backend, ggml-hip, built with
+`GGML_HIP_HIPEP` ([ggml-backend.md](ggml-backend.md)), takes a third value of
+the switch it has:
+
+| `GGML_HIP_HIPEP` | |
+|---|---|
+| `0` | ggml-hip alone |
+| `1`, or not set | splits run by code hip-ep compiles of them |
+| `highperf` | a model this runtime has an engine for (`qwen4exp`) runs by it, whole; any other as with `1` |
+
+```bash
+GGML_HIP_HIPEP=highperf llama-server -m model.gguf -ngl 99 -c 32768 \
+    --spec-type draft-mtp --spec-draft-n-max 7
+    # or: --spec-type draft-dflash2 -md drafter.gguf --spec-draft-n-max 7
+```
+
+The server's options and its API are what they were.
+`GGML_HIP_HIPEP_HIGHPERF_LIB` names the library where the system would not
+find it.
+
+```
+llama-server ── libllama ── llama_engine_* (src/llama-engine.cpp)
+                    │  ggml-model-engine.h, asked of the device's backend
+                    ▼
+              ggml-hip (ggml-cuda/hipep/highperf.cpp): GGML_HIP_HIPEP=highperf
+                    │  hipep_gguf.h, loaded at run time
+                    ▼
+              libhipep_gguf (Api.cpp) ── Qwen4Engine
+```
+
+The switch is the backend's; what it hands over is above ggml's graphs. A
+graph is an operation at a time over tensors and caches laid out by llama.cpp,
+and this runtime's speed is in what crosses those: weights laid out anew,
+paged caches, launches that hold blocks of several operations, a round's pass
+that commits nothing. So libllama asks the device's backend for an engine
+before it loads a model's tensors, and with one it loads none: the model is
+in device memory once. The context then has an engine in the place of a
+scheduler, and a `llama_memory_i` over the engine's sequences in the place of
+the caches.
+
+- **Rows.** `llama_decode` becomes a `push()` a sequence of the batch. The
+  engine keeps what the output head reads of the rows asked for, with each
+  row's largest logit's token from the head's sketch; the logits themselves
+  are made when `llama_get_logits_ith` first asks. A greedy request without
+  penalties, a grammar or log-probabilities asks for none
+  (`llama_engine_greedy_ith` in `common_sampler_sample`): 70 tokens/s, where
+  one that samples from the whole logits has 58.
+- **Drafts.** The server's rounds are the engine's: it asks for drafts,
+  decodes them with the token before them, and cuts the sequence after those
+  it accepts. Such a pass is speculative here, and the cut
+  (`llama_memory_seq_rm` within the tokens decoded last) is `keep()`. The
+  drafts are the engine's own, by the model's prediction block or a DFlash2
+  drafter, so there is no draft context. The states allow a cut nowhere else,
+  which llama.cpp knows of recurrent models (`llama_n_rs_seq`).
+- **Sequences.** The server's slots are saved sequences that take turns. A
+  batch of several is a pass each, two switches of 2 ms a batch of two. Only
+  the sequence decoded last is given drafts, and its pass comes last in a
+  batch, since nothing may run between a pass and its cut.
+- **Checkpoints.** The states of a prompt's end, which the server keeps to
+  come back to (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`), are 78 MB and take 12
+  ms each way; the pages stay where they are. A whole sequence, for the
+  server's prompt cache and slot files, has its pages too.
+
+Not there: embeddings, LoRA adapters, control vectors, context shift, images,
+a token of several sequences at once, copies of part of a sequence. A
+context that asks for embeddings is refused, and a batch of embedding rows (an
+image's) fails to decode. A model split over devices, with layers on the CPU
+(`-ngl`) or with tensor overrides is not taken: it runs as with `1`.
+
+Measured with llama-server on Qwen4-35B (gfx1151, one request at a time,
+greedy, 255 tokens):
+
+| | `0` | `1` | `highperf` | with MTP | with DFlash2 |
+|---|---|---|---|---|---|
+| "ball" prompt, thinking | 45.4 | 33.5 | 69.5 | 115 | 120 |
+| code, no thinking | 45.2 | 33.8 | 69.6 | 126 | 125 |
+| a second turn on it | 45.3 | 33.6 | 69.2 | 154 | 163 |
+
+A prompt of 32768 tokens takes 9.9 s 2048 tokens at a time (llama.cpp's
+default `-b`), and 8.9 s as one batch (`-b 32768 -ub 32768`) with the MTP
+block's rows. Drafted text is the undrafted text, and requests that run
+together have the text each has alone.
+
 ## Limits
-- Token ids in and logits out (no tokenizer yet). A pass is of one sequence:
-  several are held and share pages, but they run in turns, so together they
-  decode no faster than one does.
+- Token ids in and logits out (llama.cpp has the tokenizer). A pass is of one
+  sequence: several are held and share pages, but they run in turns, so
+  together they decode no faster than one does.
 - A sequence is restored where it was saved, not at an earlier position, and
   only by the engine that saved it; saved sequences are in device memory.
 - The QSA kernels need gfx11 (wave32 WMMA) and Qwen4's shapes (D 256, 8

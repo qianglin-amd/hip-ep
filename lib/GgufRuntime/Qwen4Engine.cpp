@@ -486,6 +486,9 @@ Qwen4Engine::~Qwen4Engine() {
     (void)hipHostFree(p);
   for (void *p : allocations_)
     (void)hipFree(p);
+  (void)hipFree(hostRows_);
+  if (hostLogits_)
+    (void)hipHostFree(hostLogits_);
   if (stream_)
     (void)hipStreamDestroy(stream_);
 }
@@ -522,6 +525,7 @@ void Qwen4Engine::reset() {
   ruleHeld_ = 0;
   history_.clear();
   specPending_ = 0;
+  kept_.clear();
   draftPos_ = -1;
   drafterDrafts_ = drafter_ && !mtp_;
   dfHeld_ = 0;
@@ -1697,8 +1701,8 @@ void Qwen4Engine::forward(const int32_t *tokens, int64_t T, int64_t logitsFrom,
       HIPEP_HIP(hipMemcpyAsync(logitsHost, logits_, hp_.nVocab * sizeof(float),
                                hipMemcpyDeviceToHost, stream_));
   } else {
-    run(T, wantLogits || pick ? logitsFrom : T, /*oneToken=*/T == 1, logitsHost,
-        nullptr, pick);
+    run(T, wantLogits || pick || hostFrom_ >= 0 ? logitsFrom : T,
+        /*oneToken=*/T == 1, logitsHost, nullptr, pick);
   }
   // A sketched pick is settled while cur_ holds the head's input: before the
   // drafter's rows, or else after the step's one synchronization.
@@ -1853,10 +1857,18 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
     const int64_t n = std::min(logitRows_, headEnd - r);
     hcMix(res_ + r * hcE, model_.headNorm, model_.headDown, model_.headUp, cur_,
           nullptr, n);
+    if (hostFrom_ >= 0) {
+      const int64_t at = r + logitsFrom - headFrom; // row r's in the pass
+      const int64_t skip = std::max<int64_t>(0, hostFrom_ - at);
+      if (skip < n)
+        HIPEP_HIP(hipMemcpyAsync(
+            hostRows_ + (hostAt_ + at + skip - hostFrom_) * E, cur_ + skip * E,
+            (n - skip) * E * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+    }
     // A step's pick, or those of a pass whose rows the sketch takes at once:
     // cur_ then holds every row's input for settlePassPicks().
-    const bool passPicks =
-        top && r == headFrom && n == headEnd - headFrom && n <= pickMany_;
+    const bool passPicks = (top || hostFrom_ >= 0) && r == headFrom &&
+                           n == headEnd - headFrom && n <= pickMany_;
     if (pickSigns_ && (pick || passPicks)) {
       HIPEP_PROFILE("head.pick");
       const int64_t V = hp_.nVocab;
@@ -1871,6 +1883,8 @@ void Qwen4Engine::run(int64_t T, int64_t logitsFrom, bool oneToken,
       passSketched_ = !pick;
       continue;
     }
+    if (hostFrom_ >= 0 && !top)
+      continue; // the host asks for the logits it reads
     {
       HIPEP_PROFILE("head.output");
       ops_->matmul(cur_, model_.output, logits_, n);

@@ -64,7 +64,9 @@ llama-cli -m model.gguf -ngl 99 -fa on
 
 Nothing else changes for llama.cpp's tools: the device is ROCm0, and every
 option means what it meant. `GGML_HIP_HIPEP=0` in the environment runs every
-split by ggml-hip alone.
+split by ggml-hip alone. `GGML_HIP_HIPEP=highperf` runs a model that hip-ep's
+own GGUF runtime has an engine for by that, whole, and others as here:
+[gguf-runtime.md](gguf-runtime.md#behind-llamacpp).
 
 ## What it takes
 
